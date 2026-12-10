@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "gramscii-network-web"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",

@@ -62,7 +62,7 @@ def believed(device: str, state) -> dict | None:
     try:
         return checked(state)
     except ValueError as wrong:
-        _unbelieved.warn(f"device {device} is not believed: {wrong}")
+        _unbelieved.warn(f"device {device} is not believed: {wrong}", device)
         return None
 
 
@@ -94,7 +94,7 @@ async def call(session: ClientSession, client_ssl, seen: Seen, method: str, path
                     said = (await response.json())["error"]["message"]
                 except (ClientError, ValueError, KeyError, TypeError):
                     said = response.reason
-                _refusals.warn(f"device {seen.device} refused {method} {path}: {said}")
+                _refusals.warn(f"device {seen.device} refused {method} {path}: {said}", seen.device)
                 return None
         except (ClientError, TimeoutError, OSError):
             continue

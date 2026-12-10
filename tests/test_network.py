@@ -440,7 +440,7 @@ async def test_the_gateway_logs_a_bounded_number_of_refused_pages_and_counts_the
 
     for index in range(10):
         await visit(index)
-    assert caplog.text.count("the gateway refused a page") == 3 and len(foreign.seen) == 3
+    assert caplog.text.count("the gateway refused a page") == 3 and len(foreign.seen[None]) == 3
     assert caplog.text.count("3 pages refused by the gateway logged this hour: the next ones are counted") == 1
     foreign.since -= reports.WINDOW  # the hour ends
     await visit(10)

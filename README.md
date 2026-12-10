@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.6.1** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.6.2** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -161,8 +161,10 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
   stopping the device that reads it. A member leaves aside a view of the server it cannot read whole, and keeps the
   last one.
 - **Refusals reach the log a bounded number of times.** Each is logged once an hour, and each kind at most 256 times
-  an hour: past that, the refusals are counted, and the count is logged when the hour ends. Whoever varies what it
-  sends fills neither the device's memory nor its log, and cannot keep what follows out of it.
+  an hour for each device that showed its certificate, and 256 for the rest together: past that, the refusals are
+  counted, and the count is logged when the hour ends. Whoever varies what it sends fills neither the device's memory
+  nor its log, cannot keep what follows out of it, and a device cannot spend another's share. A line is cut to 300
+  characters and kept on one line.
 - **Every device is declared.** A device's door answers only the computers the [manifest](#the-manifest) admits,
   each showing the very certificate it was given when it paired. A phone reaches only the phone door.
 - **A new network key needs the current one.** A device installs a new network key only if the holder of the
@@ -274,7 +276,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.6.1/gramscii_network-0.6.1-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.6.2/gramscii_network-0.6.2-py3-none-any.whl
 gramscii-network --version
 ```
 
@@ -468,6 +470,9 @@ web/build.sh            # the phone app, into src/gramscii_network/web
 cd web && cargo test    # the phone's pairing, against the values the computer's tests hold
 ```
 
+GitHub runs the tests, Ruff and the phone app's tests and build on every push and pull request, on Linux and macOS
+with Python 3.12 and 3.13 (`.github/workflows/tests.yml`).
+
 The phone app needs Rust with the `wasm32-unknown-unknown` target, and `wasm-bindgen-cli` at the version
 `web/Cargo.lock` names (`cargo install wasm-bindgen-cli --version <it> --locked`). A package refuses to build
 without the app.
@@ -495,7 +500,7 @@ files with real sha256 digests. They cover:
 - model files deleted when the catalogue removes their model, kept while a download or a llama-server holds them,
   and deleted largest first when the device's share needs the disk;
 - a view of the server of another shape, left aside by its member;
-- refusals logged once an hour and a bounded number of times, the rest counted;
+- refusals logged once an hour and a bounded number of times for each device, the rest counted, lines cut;
 - a device whose work fails stops and says why;
 - the plan.
 
@@ -507,7 +512,7 @@ The code, one file for each job, under `src/gramscii_network/`:
 | `agent.py` | the program every device runs: its state, the rounds that read the network, the downloads |
 | `door.py` | the peer door, and which devices it answers |
 | `serving.py` | the gateway and lending: which device answers a request for a model |
-| `reports.py` | log lines for refusals that may repeat: each once an hour, a bounded number of each kind, the rest counted |
+| `reports.py` | log lines for refusals that may repeat: each once an hour, a bounded number of each kind for each device, the rest counted |
 | `peers.py` | requests to other devices, the checks on the state each gives, and the new key when a device is revoked without a server |
 | `manifest.py` | the manifest: entries, signatures, merging, revocation, a new key |
 | `identity.py` | the network's key, this device's certificate and settings |

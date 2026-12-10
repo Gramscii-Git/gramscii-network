@@ -30,6 +30,7 @@ class Door:
         self.refused = Once("devices refused at the door")
         self.phones = Once("phones refused at the door between computers")
         self.registrations = Once("registrations refused")
+        self.impostors = Once("registrations as another device")
 
     @web.middleware
     async def admitted(self, request: web.Request, handler) -> web.StreamResponse:
@@ -46,10 +47,14 @@ class Door:
         entry = agent.manifest.get(device) if device is not None else None
         if entry is not None and entry.kind != "computer":
             # A phone reaches only the phone door: here it could lend, register or hand over a network key.
-            self.phones.warn(f"phone {entry.name} tried the door between computers, from {request.remote}: refused")
+            self.phones.warn(
+                f"phone {entry.name} tried the door between computers, from {request.remote}: refused", device
+            )
             return error(403, "only computers reach this door", "not_admitted")
         if device is None or not agent.manifest.admits(device, shown):
-            self.refused.warn(f"device {device}, from {request.remote}, is not admitted by this device's manifest")
+            self.refused.warn(
+                f"device {device}, from {request.remote}, is not admitted by this device's manifest", device
+            )
             return error(403, "this device is not admitted to the network", "not_admitted")
         request[DEVICE] = device
         return await handler(request)
@@ -80,14 +85,14 @@ class Door:
             if not isinstance(port, int):
                 raise ValueError(f"its port is {port!r}")
         except (KeyError, TypeError, ValueError) as wrong:
-            self.registrations.warn(f"the registration of {request[DEVICE]} is refused: {wrong}")
+            self.registrations.warn(f"the registration of {request[DEVICE]} is refused: {wrong}", request[DEVICE])
             return error(400, f"this registration is refused: {wrong}", "invalid_request_error")
         device = state["device"]
         if state["network"] != agent.me.network_id or device == agent.me.device:
             return error(400, "this registration is not for this network's server", "invalid_request_error")
         if device != request[DEVICE]:
-            self.registrations.warn(
-                f"device {request[DEVICE]} registered as {device}, which its certificate does not name"
+            self.impostors.warn(
+                f"device {request[DEVICE]} registered as {device}, which its certificate does not name", request[DEVICE]
             )
             return error(403, "a device registers only as the device its certificate names", "forbidden")
         if device not in agent.peers:

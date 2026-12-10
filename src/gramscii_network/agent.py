@@ -158,12 +158,12 @@ class Agent:
             self.manifest = held
             self.stamps["manifest.json"] = stamp
 
-    def _take_manifest(self, entries: list[dict]) -> None:
-        """Merges the entries another device passed on, when they add anything."""
-        received = manifest.verified((self.me.root / "network.pem").read_bytes(), entries)
+    def _take_manifest(self, entries: list[dict], who: str) -> None:
+        """Merges the entries another device, `who`, passed on, when they add anything."""
+        received = manifest.verified((self.me.root / "network.pem").read_bytes(), entries, who)
         if manifest.merge(self.manifest, received).digest == self.manifest.digest:
             return
-        held = manifest.receive(self.me.root, entries)
+        held = manifest.receive(self.me.root, entries, who)
         self._log_changes(self.manifest, held)
         self.manifest = held
         self.stamps["manifest.json"] = self._stamp("manifest.json")
@@ -280,7 +280,9 @@ class Agent:
                     peer.state = None
                 continue
             if state["device"] != peer.seen.device:
-                self.spoke.warn(f"device {peer.seen.device} spoke for {state['device']}: not believed")
+                self.spoke.warn(
+                    f"device {peer.seen.device} spoke for {state['device']}: not believed", peer.seen.device
+                )
                 peer.misses += 1
                 if peer.misses >= MISSES:
                     peer.state = None
@@ -288,7 +290,7 @@ class Agent:
             if state["manifest"] != self.manifest.digest:
                 entries = await self._call(peer.seen, "GET", "/manifest")
                 if entries is not None:
-                    self._take_manifest(entries)
+                    self._take_manifest(entries, peer.seen.device)
             if not self._admitted(peer.seen.device):
                 peer.state = None
                 continue
@@ -296,7 +298,7 @@ class Agent:
             if state["catalogue"] != self.catalogue.digest:
                 entries = await self._call(peer.seen, "GET", "/catalogue")
                 if entries is not None:
-                    self._keep(catalogue.merge(self.catalogue, catalogue.imported(entries)))
+                    self._keep(catalogue.merge(self.catalogue, catalogue.imported(entries, peer.seen.device)))
         self.replan()
 
     def _admitted(self, device: str) -> bool:
@@ -355,10 +357,10 @@ class Agent:
             homeless = tuple(view["homeless"])
             entries, admitted = list(view["catalogue"]), list(view["manifest"])
         except (KeyError, TypeError, AttributeError) as wrong:
-            _unread.warn(f"the server's view is not read: {wrong!r} is missing or of another shape")
+            _unread.warn(f"the server's view is not read: {wrong!r} is missing or of another shape", server["device"])
             return
-        self._keep(catalogue.imported(entries))
-        self._take_manifest(admitted)
+        self._keep(catalogue.imported(entries, server["device"]))
+        self._take_manifest(admitted, server["device"])
         self.peers = {device: peer for device, peer in known.items() if self._admitted(device)}
         self._take(Plan(holds, homeless))
 

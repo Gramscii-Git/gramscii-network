@@ -163,16 +163,17 @@ def merge(*catalogues: Catalogue) -> Catalogue:
 _refused = Once("refused catalogue entries")
 
 
-def imported(entries: list[dict]) -> Catalogue:
-    """Entries as another device or catalogue.json gives them; an entry that breaks the rules above is left out."""
+def imported(entries: list[dict], who: str | None = None) -> Catalogue:
+    """Entries as another device, `who`, or catalogue.json gives them; an entry that breaks the rules above is left
+    out."""
     models = []
     for entry in entries:
         try:
             models.append(_model(entry))
         except KeyError as missing:
-            _refused.warn(f"catalogue entry {entry.get('name')!r} refused: it has no {missing}")
+            _refused.warn(f"catalogue entry {entry.get('name')!r} refused: it has no {missing}", who)
         except (TypeError, ValueError) as refusal:
-            _refused.warn(f"catalogue entry refused: {refusal}")
+            _refused.warn(f"catalogue entry refused: {refusal}", who)
     return Catalogue(tuple(sorted(models, key=lambda model: model.name)))
 
 

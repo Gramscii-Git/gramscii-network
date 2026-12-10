@@ -4,7 +4,7 @@ import pytest
 from aiohttp import ClientSession
 from conftest import Node, created, paired, tiny_model
 
-from gramscii_network import catalogue, cli, identity, manifest, peers
+from gramscii_network import catalogue, cli, identity, manifest, peers, reports
 from gramscii_network.discovery import Seen
 
 
@@ -133,6 +133,29 @@ async def test_a_member_whose_state_is_malformed_is_refused_and_the_server_goes_
     server.agent._server_round()  # the plan is made again: the refused state is not in it
     assert server.agent.peers[b.me.device].state["accelerator"] == whole()["accelerator"]
     assert caplog.text.count(f"the registration of {b.me.device} is refused") == 1
+
+
+async def test_a_member_spends_only_its_own_share_of_the_server_s_log(office, monkeypatch, caplog):
+    server, (a, b), _ = office
+    await _round(server, [a, b])
+    monkeypatch.setattr(reports, "LIMIT", 1)
+    whole_a, whole_b = a.agent.state, b.agent.state
+    for wrong in ({"accelerator": "tpu"}, {"memory": "a lot"}):  # Mac A spends its share
+        monkeypatch.setattr(a.agent, "state", lambda wrong=wrong: {**whole_a(), **wrong})
+        await a.agent._member_round()
+    monkeypatch.setattr(b.agent, "state", lambda: {**whole_b(), "accelerator": "tpu"})
+    await b.agent._member_round()
+    assert f"the registration of {b.me.device} is refused" in caplog.text
+    impostor = {"state": {**whole_a(), "device": b.me.device}, "port": a.port}
+    async with ClientSession() as session:
+        async with session.post(
+            f"https://127.0.0.1:{server.port}/register",
+            json=impostor,
+            ssl=a.me.context(server=False),
+            server_hostname=identity.hostname(server.me.device),
+        ) as response:
+            assert response.status == 403
+    assert f"device {a.me.device} registered as {b.me.device}" in caplog.text
 
 
 async def test_a_member_believes_no_device_of_another_protocol_in_the_server_s_view(office, monkeypatch):
