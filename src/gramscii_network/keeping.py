@@ -1,8 +1,7 @@
 """The model files a device keeps. It downloads those of its share, from the server for a member and from Hugging Face
 otherwise; on the server it fetches the file a member asks for; and it deletes the files it holds for nothing, when
-the disk is needed for its share or a day after their model was removed."""
+the disk is needed for its share or a day after it first saw their model removed."""
 
-import datetime
 import logging
 import time
 from typing import TYPE_CHECKING
@@ -38,27 +37,35 @@ class Keeper:
         self.agent = agent
         self.waiting: dict[str, float] = {}  # model name -> when its download may be tried again
         self.mirroring: set[str] = set()
+        self.removed: dict[str, float] = {}  # sha256 of a removed model -> when this device first saw it removed
 
     def prune(self) -> None:
-        """Deletes the files of the models the catalogue removed more than GRACE ago that no model it has shares."""
-        agent = self.agent
+        """Deletes the files of the models the catalogue removed that no model it has shares, GRACE after this device
+        first saw them removed: the date a removal carries is the clock of whoever removed, and it may be early."""
+        agent, now = self.agent, time.monotonic()
         live = {model.sha256 for model in agent.catalogue.models}
-        since = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=GRACE)
-        removed = {model.sha256 for model in agent.catalogue.entries if model.removed and model.moment < since}
-        for name in agent.files.prune(removed - live):
+        self.removed = {
+            model.sha256: self.removed.get(model.sha256, now)
+            for model in agent.catalogue.entries
+            if model.removed and model.sha256 not in live
+        }
+        gone = {sha256 for sha256, since in self.removed.items() if now - since >= GRACE}
+        for name in agent.files.prune(gone):
             log.info("deleted %s: its model was removed from the catalogue", name)
 
     def make_room(self, model: catalogue.Model) -> bool:
         """Deletes files this device holds for nothing until the disk has room for the rest of `model` beside what
         always stays free, and says whether it has: first those of removed models, then, largest first, those of models
-        the plan gives other devices, a ready file only once another device holds that model ready, as this one may be
-        the network's only copy. None that this device's share, a llama-server or a download holds."""
+        the plan gives other devices, a ready file only once another device that lends holds that model ready, as this
+        one may be the copy the network can use. None that this device's share, a llama-server or a download holds."""
         agent, files = self.agent, self.agent.files
         share = {agent.catalogue.get(name) for name in agent.plan.holds.get(agent.me.device, ())}
         needed = {item.sha256 for item in share if item} | {model.sha256}
         needed |= {server.model.sha256 for server in agent.servers.running.values()}
         live = {item.sha256 for item in agent.catalogue.models}
-        names = {name for peer in agent.peers.values() if peer.state for name in peer.state["ready"]}
+        names = {
+            name for peer in agent.peers.values() if peer.state and peer.state["lends"] for name in peer.state["ready"]
+        }
         elsewhere = {item.sha256 for item in agent.catalogue.models if item.name in names}
         spare = {
             item.sha256: item

@@ -1,6 +1,7 @@
 """A network without a server: real agents on loopback, TLS between them, the stand-in llama-server."""
 
 import asyncio
+import datetime
 import fcntl
 import ssl
 import time
@@ -303,7 +304,16 @@ async def test_revoking_a_device_without_a_server_hands_a_new_key_to_the_devices
             await node.close()
 
 
-async def test_a_model_that_does_not_load_here_or_on_a_lender_is_asked_of_the_next_device(tmp_path, fake_hub):
+@pytest.mark.parametrize("gone_at_once", [False, True])
+async def test_a_model_that_does_not_load_here_or_on_a_lender_is_asked_of_the_next_device(
+    tmp_path, fake_hub, monkeypatch, gone_at_once
+):
+    if gone_at_once:  # llama-server stops before its processor time can be measured
+
+        def gone(pid: int):
+            raise psutil.NoSuchProcess(pid)
+
+        monkeypatch.setattr(psutil, "Process", gone)
     tiny = await tiny_model("tiny", "tiny-Q4_K_M.gguf")
     first = created(tmp_path / "a", "home")
     others = [paired(tmp_path / name, first, None) for name in ("b", "c")]
@@ -362,26 +372,35 @@ async def test_the_gateway_answers_no_page_of_another_site(mesh):
                 assert response.status == 403
 
 
-async def test_a_device_deletes_only_its_own_files_of_a_model_removed_a_day_ago(mesh, monkeypatch):
+async def test_a_device_deletes_only_its_own_files_a_day_after_it_saw_their_model_removed(mesh):
     a, _, tiny = mesh
     await a.agent.keeper.download(tiny)
-    root = a.files.root
+    root, keeper = a.files.root, a.agent.keeper
     others = [root / "tiny-Q4_K_M.gguf", root / f"{tiny.sha256}.gguf.backup", root / f"{'e' * 64}.gguf"]
     for path in others:  # the owner's files, and one of a model whose entry has not arrived yet
         path.write_bytes(b"weights")
-    a.agent.catalogue = a.agent.catalogue.remove("tiny")
-    a.agent.keeper.prune()
-    assert a.files.ready(tiny)  # removed a moment ago: it may be added back
-    monkeypatch.setattr(keeping, "GRACE", 0)
+
+    def a_day_passes() -> None:
+        keeper.removed = {sha256: since - keeping.GRACE for sha256, since in keeper.removed.items()}
+
+    two_days_ago = datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=2)
+    backdated = replace(tiny, changed=two_days_ago.strftime(catalogue.MOMENT), removed=True)
+    a.agent.catalogue = catalogue.Catalogue((backdated,))  # a removal dated two days ago, seen now
+    keeper.prune()
+    assert a.files.ready(tiny)  # the day is counted from now: it may be added back
+    a_day_passes()
     a.agent.catalogue = a.agent.catalogue.put(replace(tiny, name="twin"))
-    a.agent.keeper.prune()
+    keeper.prune()
     assert a.files.ready(tiny)  # twin has the same weights
     a.agent.catalogue = a.agent.catalogue.remove("twin")
+    keeper.prune()
+    assert a.files.ready(tiny)  # removed again, seen again now
+    a_day_passes()
     with (root / f"{tiny.sha256}.gguf.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # a download in progress
-        a.agent.keeper.prune()
+        keeper.prune()
         assert a.files.ready(tiny)
-    a.agent.keeper.prune()
+    keeper.prune()
     assert sorted(root.iterdir()) == sorted(others)
 
 
@@ -434,7 +453,12 @@ async def test_a_device_makes_room_for_its_share_with_the_files_it_holds_for_not
     await a.agent.keeper.download(tiny)  # small's file is the network's only ready copy: it stays, and tiny waits
     assert a.files.ready(small) and not a.files.partial(other).exists() and not a.files.ready(tiny)
     assert a.agent.keeper.waiting["tiny"] > time.monotonic()
-    await a.agent._mesh_round()  # Mac A learns that Mac B holds small ready
+    b.agent.settings = replace(b.agent.settings, lend="never")
+    await a.agent._mesh_round()  # Mac A learns that Mac B holds small ready, but lends nothing
+    a.agent.plan = mine
+    assert not a.agent.keeper.make_room(tiny) and a.files.ready(small)
+    b.agent.settings = replace(b.agent.settings, lend="when-free")
+    await a.agent._mesh_round()  # and now lends it
     a.agent.plan = mine
     a.servers.running["small"] = SimpleNamespace(model=small)  # loaded here: it stays
     assert not a.agent.keeper.make_room(tiny) and a.files.ready(small)

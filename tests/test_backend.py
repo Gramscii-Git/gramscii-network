@@ -6,7 +6,7 @@ import datetime
 from conftest import STAND_IN
 
 from gramscii_network import catalogue
-from gramscii_network.backend import Busy, Files, Servers
+from gramscii_network.backend import Busy, Files, Running, Servers
 from gramscii_network.catalogue import MIB
 
 
@@ -66,3 +66,9 @@ async def test_accelerator_memory_the_owner_s_programs_take_is_left_to_them(tmp_
         await pool.acquire(chat)
     finally:
         await pool.close()
+
+
+def test_a_llama_server_that_stopped_before_it_was_measured_takes_no_processor_time(tmp_path):
+    held = servers(tmp_path, 1024 * MIB)
+    held.running["tiny"] = Running(model("tiny"), None, "http://127.0.0.1:1", meter=None)
+    assert held.cpu() == 0.0

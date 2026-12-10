@@ -206,7 +206,7 @@ class Servers:
         total = 0.0
         for server in list(self.running.values()):
             try:
-                total += server.meter.cpu_percent(None)
+                total += server.meter.cpu_percent(None) if server.meter else 0.0
             except psutil.Error:
                 continue
         return total
@@ -274,8 +274,11 @@ class Servers:
                 stdout=log,
                 stderr=log,
             )
-        meter = psutil.Process(process.pid)
-        meter.cpu_percent(None)
+        try:
+            meter = psutil.Process(process.pid)
+            meter.cpu_percent(None)
+        except psutil.Error:  # it stopped at once: _loaded says so
+            meter = None
         # Busy from the start: while it loads, its memory is taken and neither another start nor the reaper stops it.
         return Running(model, process, f"http://127.0.0.1:{port}", active=1, meter=meter)
 
