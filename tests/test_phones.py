@@ -7,6 +7,7 @@ import datetime
 import ipaddress
 import json
 import ssl
+import time
 from dataclasses import replace
 
 import pytest
@@ -283,8 +284,10 @@ async def test_a_phone_s_request_is_the_network_s_so_a_computer_that_does_not_le
     assert (await phone.call("POST", "/phone/v1/..%2Fslots%2F0%3Faction=erase", json=asked))[0] == 404
 
 
-async def test_the_challenges_open_at_once_are_bounded(home, monkeypatch):
+async def test_one_address_holds_a_few_challenges_and_takes_no_other_phone_s_place(home):
     node, _ = home
-    monkeypatch.setattr(phones, "OPEN", 2)
+    door = node.agent.phones
+    door.challenges["elsewhere"] = ("192.168.1.7", time.monotonic() + 60)  # another phone's, not answered yet
     phone = Phone(node)
-    assert [(await phone.call("GET", "/phone/challenge"))[0] for _ in range(3)] == [200, 200, 429]
+    asked = [(await phone.call("GET", "/phone/challenge"))[1]["challenge"] for _ in range(phones.PER_ADDRESS + 2)]
+    assert set(door.challenges) == {"elsewhere", *asked[-phones.PER_ADDRESS :]}  # the oldest of this address gave way

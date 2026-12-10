@@ -40,7 +40,8 @@ APP = Path(__file__).parent / "web"  # the built web app
 TYPES = {".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".css": "text/css"}
 INVITATION = "invitation.json"  # written by `invite` while its invitation is open: the port it listens on
 CHALLENGE = 60  # seconds a challenge may be answered
-OPEN = 256  # challenges open at once: whoever asks for more fills no memory
+PER_ADDRESS = 4  # challenges open at once for one address: a new one replaces its oldest, so whoever asks for more
+# fills no memory and takes no other phone's place
 SESSION = 12 * 3600  # seconds a phone's session lasts
 ONLINE = 60  # seconds since its last report a phone counts as online
 REPORT = {"version": str, "storage": int, "memory": float, "wasm_memory": int, "gpu": str}  # what a phone reports
@@ -71,7 +72,7 @@ def _reported(data: dict) -> dict:
 class Phones:
     def __init__(self, agent: "Agent"):
         self.agent = agent
-        self.challenges: dict[str, float] = {}  # challenge -> until when it may be answered
+        self.challenges: dict[str, tuple[str, float]] = {}  # challenge -> the address that asked, until when
         self.sessions: dict[str, tuple[str, float]] = {}  # token -> phone, until when
         self.reports: dict[str, dict] = {}  # phone -> its last report, with when it came
         self.runners: list[web.AppRunner] = []
@@ -160,12 +161,14 @@ class Phones:
 
     async def challenge(self, request: web.Request) -> web.Response:
         now = time.monotonic()
-        self.challenges = {key: until for key, until in self.challenges.items() if until > now}
+        self.challenges = {key: held for key, held in self.challenges.items() if held[1] > now}
         self.sessions = {key: held for key, held in self.sessions.items() if held[1] > now}
-        if len(self.challenges) >= OPEN:
-            return error(429, "too many challenges are open: ask again in a minute", "busy")
+        address = request.remote or ""
+        own = sorted((until, key) for key, (asker, until) in self.challenges.items() if asker == address)
+        for _, key in own[: max(0, len(own) - PER_ADDRESS + 1)]:
+            del self.challenges[key]
         challenge = base64.b64encode(secrets.token_bytes(32)).decode()
-        self.challenges[challenge] = now + CHALLENGE
+        self.challenges[challenge] = (address, now + CHALLENGE)
         return web.json_response({"challenge": challenge})
 
     async def session(self, request: web.Request) -> web.Response:
@@ -173,7 +176,7 @@ class Phones:
         for it; it gets a token for SESSION seconds."""
         data = await request.json()
         device, challenge, signature = data.get("device"), data.get("challenge"), data.get("signature")
-        until = self.challenges.pop(challenge, 0) if isinstance(challenge, str) else 0
+        until = self.challenges.pop(challenge, ("", 0))[1] if isinstance(challenge, str) else 0
         if until < time.monotonic():
             return error(403, "the challenge is unknown or expired: ask for a new one", "forbidden")
         self.agent.reread_manifest()  # an invitation on this computer may have just declared the phone

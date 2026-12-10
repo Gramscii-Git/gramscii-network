@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.6.5** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.6.6** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -266,8 +266,8 @@ compiled to WebAssembly. Nothing is installed from a store. In a network with a 
   own P-256 key, made in the browser, which never leaves it.
 - **Each visit opens a session.** The phone signs a challenge from the computer with its key. The computer checks the
   signature with the certificate the manifest declares for that phone and opens a session for 12 hours. A revoked
-  phone loses its session at once. At most 256 challenges are open at once, so whoever asks for more fills no
-  memory.
+  phone loses its session at once. An address holds at most 4 challenges open, a new one replacing its oldest, so
+  whoever asks for more fills no memory and takes no other phone's place.
 - **What a phone does.** It sees the computers, what they hold and the phones online. It asks the network's models,
   and the answer appears as it is written; the computer it reaches answers it itself only while it lends. It reports
   what it could hold, measured in the browser: the storage the browser grants the page, the memory, the WebAssembly
@@ -291,7 +291,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.6.5/gramscii_network-0.6.5-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.6.6/gramscii_network-0.6.6-py3-none-any.whl
 gramscii-network --version
 ```
 
@@ -453,7 +453,7 @@ valid one it gets 401.
 |---|---|
 | `GET /` and the app's files | the web app |
 | `POST /pair/commit`, `POST /pair/reveal` | pairing, passed to the open invitation; 409 `closed` when there is none |
-| `GET /phone/challenge` | a challenge, valid once for 60 seconds; 429 while 256 are open |
+| `GET /phone/challenge` | a challenge, valid once for 60 seconds; an address holds at most 4, a new one replacing its oldest |
 | `POST /phone/session` | `{device, challenge, signature}`, the signature ECDSA P-256 SHA-256 in DER and base64: a token for 12 hours |
 | `POST /phone/report` | what the phone could hold |
 | `GET /phone/network` | the gateway's `/network`, with the phones online |
@@ -500,7 +500,7 @@ files with real sha256 digests. They cover:
 - revoking a device, with a server and without one, where the new key reaches only the devices that answer;
 - the server's registration and file mirror, a member that downloads through the server's address it reaches, and a
   server that waits before fetching again a file it could not fetch;
-- phones: pairing through the phone door, sessions and their refusals, bounded challenges, revocation, reports and
+- phones: pairing through the phone door, sessions and their refusals, challenges bounded for each address, revocation, reports and
   the gateway, served by their computer only while it lends, the refusal at the door between computers, a
   certificate for phones that a site on the internet cannot use, and a phone door's certificate that a VPN's or a
   public address does not spoil;
