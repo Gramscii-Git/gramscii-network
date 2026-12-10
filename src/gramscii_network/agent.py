@@ -80,7 +80,8 @@ class Agent:
         self.phones = Phones(self)
         self.announcer: Announcer | None = None
         self.keys = asyncio.Lock()
-        self.refused: set[str] = set()  # devices already reported as not admitted
+        self.refused = Once("devices not admitted")
+        self.spoke = Once("devices that spoke for another")
 
     # What this device is and holds.
 
@@ -279,7 +280,7 @@ class Agent:
                     peer.state = None
                 continue
             if state["device"] != peer.seen.device:
-                log.warning("device %s spoke for %s: not believed", peer.seen.device, state["device"])
+                self.spoke.warn(f"device {peer.seen.device} spoke for {state['device']}: not believed")
                 peer.misses += 1
                 if peer.misses >= MISSES:
                     peer.state = None
@@ -300,11 +301,8 @@ class Agent:
 
     def _admitted(self, device: str) -> bool:
         if self.manifest.admits(device):
-            self.refused.discard(device)
             return True
-        if device not in self.refused:
-            self.refused.add(device)
-            log.warning("device %s is not admitted by the manifest: it is neither asked nor answered", device)
+        self.refused.warn(f"device {device} is not admitted by the manifest: it is neither asked nor answered")
         return False
 
     def view(self) -> dict:

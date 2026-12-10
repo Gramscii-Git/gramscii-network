@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.6.0** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.6.1** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -160,8 +160,9 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
   missing or of another kind, is not believed, and the device that gave it is left out of the plan, without
   stopping the device that reads it. A member leaves aside a view of the server it cannot read whole, and keeps the
   last one.
-- **Refusals reach the log a bounded number of times.** Each is logged once, and each kind at most 256 times, so
-  whoever varies what it sends fills neither the device's memory nor its log.
+- **Refusals reach the log a bounded number of times.** Each is logged once an hour, and each kind at most 256 times
+  an hour: past that, the refusals are counted, and the count is logged when the hour ends. Whoever varies what it
+  sends fills neither the device's memory nor its log, and cannot keep what follows out of it.
 - **Every device is declared.** A device's door answers only the computers the [manifest](#the-manifest) admits,
   each showing the very certificate it was given when it paired. A phone reaches only the phone door.
 - **A new network key needs the current one.** A device installs a new network key only if the holder of the
@@ -273,7 +274,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.6.0/gramscii_network-0.6.0-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.6.1/gramscii_network-0.6.1-py3-none-any.whl
 gramscii-network --version
 ```
 
@@ -493,7 +494,8 @@ files with real sha256 digests. They cover:
 - disk read as it is now, interrupted downloads that go on, a device away for a while;
 - model files deleted when the catalogue removes their model, kept while a download or a llama-server holds them,
   and deleted largest first when the device's share needs the disk;
-- a view of the server of another shape, left aside by its member, and refusals logged a bounded number of times;
+- a view of the server of another shape, left aside by its member;
+- refusals logged once an hour and a bounded number of times, the rest counted;
 - a device whose work fails stops and says why;
 - the plan.
 
@@ -505,7 +507,7 @@ The code, one file for each job, under `src/gramscii_network/`:
 | `agent.py` | the program every device runs: its state, the rounds that read the network, the downloads |
 | `door.py` | the peer door, and which devices it answers |
 | `serving.py` | the gateway and lending: which device answers a request for a model |
-| `reports.py` | log lines for refusals that may repeat: each once, and a bounded number of each kind |
+| `reports.py` | log lines for refusals that may repeat: each once an hour, a bounded number of each kind, the rest counted |
 | `peers.py` | requests to other devices, the checks on the state each gives, and the new key when a device is revoked without a server |
 | `manifest.py` | the manifest: entries, signatures, merging, revocation, a new key |
 | `identity.py` | the network's key, this device's certificate and settings |

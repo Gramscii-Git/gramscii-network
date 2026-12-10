@@ -11,6 +11,7 @@ from aiohttp import web
 from . import identity, manifest, peers
 from .discovery import Seen
 from .peers import Peer
+from .reports import Once
 from .serving import error
 
 if TYPE_CHECKING:
@@ -26,7 +27,9 @@ class Door:
         self.agent = agent
         self.runner: web.AppRunner | None = None
         self.address: tuple[str, int] | None = None
-        self.refused: set[str] = set()  # devices already reported as refused
+        self.refused = Once("devices refused at the door")
+        self.phones = Once("phones refused at the door between computers")
+        self.registrations = Once("registrations refused")
 
     @web.middleware
     async def admitted(self, request: web.Request, handler) -> web.StreamResponse:
@@ -43,16 +46,11 @@ class Door:
         entry = agent.manifest.get(device) if device is not None else None
         if entry is not None and entry.kind != "computer":
             # A phone reaches only the phone door: here it could lend, register or hand over a network key.
-            log.warning("phone %s tried the door between computers, from %s: refused", entry.name, request.remote)
+            self.phones.warn(f"phone {entry.name} tried the door between computers, from {request.remote}: refused")
             return error(403, "only computers reach this door", "not_admitted")
         if device is None or not agent.manifest.admits(device, shown):
-            if device not in self.refused:
-                self.refused.add(device)
-                log.warning(
-                    "device %s, from %s, is not admitted by this device's manifest: refused", device, request.remote
-                )
+            self.refused.warn(f"device {device}, from {request.remote}, is not admitted by this device's manifest")
             return error(403, "this device is not admitted to the network", "not_admitted")
-        self.refused.discard(device)
         request[DEVICE] = device
         return await handler(request)
 
@@ -82,14 +80,14 @@ class Door:
             if not isinstance(port, int):
                 raise ValueError(f"its port is {port!r}")
         except (KeyError, TypeError, ValueError) as wrong:
-            log.warning("a registration from %s is refused: %s", request.remote, wrong)
+            self.registrations.warn(f"the registration of {request[DEVICE]} is refused: {wrong}")
             return error(400, f"this registration is refused: {wrong}", "invalid_request_error")
         device = state["device"]
         if state["network"] != agent.me.network_id or device == agent.me.device:
             return error(400, "this registration is not for this network's server", "invalid_request_error")
         if device != request[DEVICE]:
-            log.warning(
-                "a device registering from %s spoke for %s, which its certificate does not name", request.remote, device
+            self.registrations.warn(
+                f"device {request[DEVICE]} registered as {device}, which its certificate does not name"
             )
             return error(403, "a device registers only as the device its certificate names", "forbidden")
         if device not in agent.peers:

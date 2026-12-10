@@ -89,19 +89,21 @@ async def test_the_catalogue_is_changed_only_on_the_server(office, monkeypatch):
     assert not a.me.invites
 
 
-async def test_a_member_registers_only_as_the_device_its_certificate_names(office):
+async def test_a_member_registers_only_as_the_device_its_certificate_names(office, caplog):
     server, (a, b), _ = office
     await _round(server, [a, b])
     impostor = {"state": {**a.agent.state(), "device": b.me.device}, "port": a.port}
     async with ClientSession() as session:
-        async with session.post(
-            f"https://127.0.0.1:{server.port}/register",
-            json=impostor,
-            ssl=a.me.context(server=False),
-            server_hostname=identity.hostname(server.me.device),
-        ) as response:
-            assert response.status == 403
+        for _ in range(2):
+            async with session.post(
+                f"https://127.0.0.1:{server.port}/register",
+                json=impostor,
+                ssl=a.me.context(server=False),
+                server_hostname=identity.hostname(server.me.device),
+            ) as response:
+                assert response.status == 403
     assert server.agent.peers[b.me.device].seen.port == b.port
+    assert caplog.text.count(f"device {a.me.device} registered as {b.me.device}") == 1
 
 
 async def test_a_revoked_member_is_refused_by_the_server_and_by_the_other_members(office):
@@ -121,14 +123,16 @@ async def test_a_revoked_member_is_refused_by_the_server_and_by_the_other_member
     assert await peers.call(b.agent.session, b.agent.client_ssl, at_a, "GET", "/state") is None
 
 
-async def test_a_member_whose_state_is_malformed_is_refused_and_the_server_goes_on(office, monkeypatch):
+async def test_a_member_whose_state_is_malformed_is_refused_and_the_server_goes_on(office, monkeypatch, caplog):
     server, (a, b), _ = office
     await _round(server, [a, b])
     whole = b.agent.state
     monkeypatch.setattr(b.agent, "state", lambda: {**whole(), "accelerator": "tpu"})
-    await b.agent._member_round()
+    for _ in range(2):
+        await b.agent._member_round()
     server.agent._server_round()  # the plan is made again: the refused state is not in it
     assert server.agent.peers[b.me.device].state["accelerator"] == whole()["accelerator"]
+    assert caplog.text.count(f"the registration of {b.me.device} is refused") == 1
 
 
 async def test_a_member_believes_no_device_of_another_protocol_in_the_server_s_view(office, monkeypatch):

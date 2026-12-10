@@ -128,13 +128,13 @@ async def tiny_model(name: str, file: str) -> catalogue.Model:
 
 
 @pytest.fixture(autouse=True)
-def nothing_reported_yet():
-    """Each test starts with no refusal logged: the modules' own records of what they logged are emptied."""
+def nothing_reported_yet(monkeypatch):
+    """Each test starts with no refusal logged: the modules' own records of what they logged are new."""
     for name, module in list(sys.modules.items()):
         if name.startswith("gramscii_network"):
-            for value in vars(module).values():
+            for attribute, value in list(vars(module).items()):
                 if isinstance(value, reports.Once):
-                    value.seen.clear()
+                    monkeypatch.setattr(module, attribute, reports.Once(value.kind))
 
 
 @pytest.fixture(autouse=True)

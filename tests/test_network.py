@@ -238,25 +238,29 @@ async def test_a_device_that_speaks_for_another_is_not_believed(mesh, monkeypatc
     assert set(a.agent.plan.holds) <= {a.me.device}
 
 
-async def test_a_device_the_manifest_does_not_declare_is_neither_asked_nor_answered(mesh, tmp_path):
+async def test_a_device_the_manifest_does_not_declare_is_neither_asked_nor_answered(mesh, tmp_path, caplog):
     a, b, _ = mesh
     # Made with the network's own key, so its certificate is genuine, but never paired: the manifest lacks it.
     key, public = identity.device_key()
     undeclared = identity.join(tmp_path / "u", a.me.bundle(public, None, "computer"), key)
     async with ClientSession() as session:
-        async with session.get(
-            f"https://127.0.0.1:{b.port}/state",
-            ssl=undeclared.context(server=False),
-            server_hostname=identity.hostname(b.me.device),
-        ) as response:
-            assert response.status == 403
+        for _ in range(2):
+            async with session.get(
+                f"https://127.0.0.1:{b.port}/state",
+                ssl=undeclared.context(server=False),
+                server_hostname=identity.hostname(b.me.device),
+            ) as response:
+                assert response.status == 403
+    assert caplog.text.count(f"device {undeclared.device}, from 127.0.0.1, is not admitted") == 1
     (tmp_path / "u" / "manifest.json").write_text((a.me.root / "manifest.json").read_text())
     intruder = await Node(undeclared, "Intruder").start()
     try:
         a.agent.seen(undeclared.device, Seen(undeclared.device, ("127.0.0.1",), intruder.port))
-        await a.agent._mesh_round()
+        for _ in range(2):
+            await a.agent._mesh_round()
         assert a.agent.peers[undeclared.device].state is None
         assert undeclared.device not in a.agent.plan.holds
+        assert caplog.text.count(f"device {undeclared.device} is not admitted by the manifest") == 1
     finally:
         await intruder.close()
 
@@ -338,6 +342,11 @@ async def test_a_device_whose_state_is_malformed_or_of_another_protocol_is_not_b
     await a.agent._mesh_round()
     assert a.agent.peers[b.me.device].state is None
     assert "speaks protocol 0" in caplog.text and "its disk is None" in caplog.text
+    monkeypatch.setattr(b.agent, "state", lambda: {**whole(), "device": a.me.device})  # B speaks for A
+    for _ in range(2):
+        await a.agent._mesh_round()
+        assert a.agent.peers[b.me.device].state is None
+    assert caplog.text.count(f"device {b.me.device} spoke for {a.me.device}") == 1
 
 
 async def test_the_gateway_answers_no_page_of_another_site(mesh):
@@ -418,14 +427,22 @@ async def test_a_device_makes_room_for_its_share_with_the_files_the_plan_gives_o
     assert not a.files.path(small).exists() and not a.files.marker(small).exists()
 
 
-async def test_the_gateway_logs_a_bounded_number_of_refused_pages(mesh, monkeypatch, caplog):
+async def test_the_gateway_logs_a_bounded_number_of_refused_pages_and_counts_the_rest(mesh, monkeypatch, caplog):
     a, _, _ = mesh
     monkeypatch.setattr(reports, "LIMIT", 3)
-    async with ClientSession() as session:
-        for index in range(10):  # a page that changes its host name at every request
+    foreign = a.agent.serving.foreign
+
+    async def visit(index: int) -> None:  # a page that changes its host name at every request
+        async with ClientSession() as session:
             headers = {"Host": f"rebound-{index}.example"}
             async with session.get(f"http://127.0.0.1:{a.gateway.port}/v1/models", headers=headers) as response:
                 assert response.status == 403
-    assert caplog.text.count("the gateway refused a page") == 3
-    assert caplog.text.count("3 pages refused by the gateway logged: the next ones are not") == 1
-    assert len(a.agent.serving.foreign.seen) == 4
+
+    for index in range(10):
+        await visit(index)
+    assert caplog.text.count("the gateway refused a page") == 3 and len(foreign.seen) == 3
+    assert caplog.text.count("3 pages refused by the gateway logged this hour: the next ones are counted") == 1
+    foreign.since -= reports.WINDOW  # the hour ends
+    await visit(10)
+    assert "7 more pages refused by the gateway in the last hour, not logged" in caplog.text
+    assert "the gateway refused a page of no origin as rebound-10.example" in caplog.text

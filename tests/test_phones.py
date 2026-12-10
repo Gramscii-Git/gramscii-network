@@ -187,7 +187,7 @@ async def test_the_certificate_phones_install_cannot_vouch_for_a_site_on_the_int
         server.close()
 
 
-async def test_a_phone_is_refused_at_the_door_between_computers(home, tmp_path):
+async def test_a_phone_is_refused_at_the_door_between_computers(home, tmp_path, caplog):
     node, _ = home
     phone = Phone(node)
     bundle = await phone.pair()
@@ -201,6 +201,7 @@ async def test_a_phone_is_refused_at_the_door_between_computers(home, tmp_path):
             options = {"ssl": client, "server_hostname": identity.hostname(node.me.device), "json": {}}
             async with session.request(method, door + path, **options) as response:
                 assert response.status == 403, path
+    assert caplog.text.count("tried the door between computers") == 1
 
 
 async def test_a_new_network_key_not_endorsed_by_the_current_one_is_refused(tmp_path):
