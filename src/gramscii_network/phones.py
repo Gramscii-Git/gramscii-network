@@ -75,9 +75,8 @@ class Phones:
         # A challenge carries until when it may be answered, signed with this key, so the door keeps none it gave:
         # who is not a phone of the network fills no memory and takes no phone's place, from however many addresses.
         self.key = secrets.token_bytes(32)
-        self.used: dict[
-            str, float
-        ] = {}  # challenge a phone has opened a session with -> until when it could be answered
+        # the bytes of a challenge a phone opened a session with -> until when it could be answered
+        self.used: dict[bytes, float] = {}
         self.sessions: dict[str, tuple[str, float]] = {}  # token -> phone, until when
         self.reports: dict[str, dict] = {}  # phone -> its last report, with when it came
         self.runners: list[web.AppRunner] = []
@@ -170,16 +169,16 @@ class Phones:
         challenge = base64.b64encode(told + hmac.digest(self.key, told, "sha256")).decode()
         return web.json_response({"challenge": challenge})
 
-    def _until(self, challenge) -> float:
-        """Until when a challenge this door gave may be answered; 0 for any other."""
+    def _given(self, challenge) -> bytes | None:
+        """The bytes of a challenge this door gave, however its base64 is spelled; None for any other."""
         try:
             raw = base64.b64decode(challenge, validate=True)
         except (TypeError, ValueError):
-            return 0
+            return None
         told, mac = raw[:24], raw[24:]
         if len(raw) != 56 or not hmac.compare_digest(mac, hmac.digest(self.key, told, "sha256")):
-            return 0
-        return struct.unpack(">d", told[:8])[0]
+            return None
+        return raw
 
     async def session(self, request: web.Request) -> web.Response:
         """A phone proves itself by signing a challenge (ECDSA P-256, SHA-256, DER) with the key the manifest declares
@@ -187,7 +186,8 @@ class Phones:
         data = await request.json()
         device, challenge, signature = data.get("device"), data.get("challenge"), data.get("signature")
         now = time.monotonic()
-        until = self._until(challenge) if isinstance(challenge, str) else 0
+        raw = self._given(challenge) if isinstance(challenge, str) else None
+        until = struct.unpack(">d", raw[:8])[0] if raw else 0
         if until < now:
             return error(403, "the challenge is unknown or expired: ask for a new one", "forbidden")
         self.agent.reread_manifest()  # an invitation on this computer may have just declared the phone
@@ -196,15 +196,13 @@ class Phones:
             return error(403, "the network admits no such phone: pair it again", "not_admitted")
         public = x509.load_pem_x509_certificate(entry.certificate.encode()).public_key()
         try:
-            public.verify(
-                base64.b64decode(signature, validate=True), base64.b64decode(challenge), ec.ECDSA(hashes.SHA256())
-            )
+            public.verify(base64.b64decode(signature, validate=True), raw, ec.ECDSA(hashes.SHA256()))
         except (InvalidSignature, TypeError, ValueError):
             return error(403, "the signature does not match this phone's key", "forbidden")
         self.used = {key: held for key, held in self.used.items() if held > now}
-        if challenge in self.used:
+        if raw in self.used:
             return error(403, "the challenge is unknown or expired: ask for a new one", "forbidden")
-        self.used[challenge] = until
+        self.used[raw] = until
         self.sessions = {key: held for key, held in self.sessions.items() if held[1] > now}
         token = secrets.token_urlsafe(32)
         self.sessions[token] = (device, now + SESSION)

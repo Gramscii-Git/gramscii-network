@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.6.8** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.6.9** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -293,7 +293,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.6.8/gramscii_network-0.6.8-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.6.9/gramscii_network-0.6.9-py3-none-any.whl
 gramscii-network --version
 ```
 

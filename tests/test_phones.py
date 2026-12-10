@@ -8,6 +8,7 @@ import ipaddress
 import json
 import secrets
 import ssl
+import string
 import struct
 import time
 from dataclasses import replace
@@ -109,6 +110,12 @@ async def test_a_phone_proves_itself_by_signing_a_challenge_with_its_declared_ke
     signed = {"device": phone.device, "challenge": answer["challenge"], "signature": phone.sign(answer["challenge"])}
     assert (await phone.call("POST", "/phone/session", json=signed))[0] == 200
     assert (await phone.call("POST", "/phone/session", json=signed))[0] == 403
+    letters = string.ascii_uppercase + string.ascii_lowercase + string.digits + "+/"
+    last = answer["challenge"].rstrip("=")[-1]  # it carries two bits the bytes do not use
+    spelled = answer["challenge"].replace(last + "=", letters[letters.index(last) ^ 1] + "=")
+    assert spelled != answer["challenge"] and base64.b64decode(spelled) == base64.b64decode(answer["challenge"])
+    resent = {**signed, "challenge": spelled}
+    assert (await phone.call("POST", "/phone/session", json=resent))[0] == 403
     impostor = Phone(node)
     impostor.device = phone.device
     assert await impostor.sign_in() == 403
