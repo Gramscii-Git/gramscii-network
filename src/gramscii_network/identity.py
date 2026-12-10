@@ -50,6 +50,11 @@ PRIVATE = tuple(
 )
 
 
+def private(address: str) -> bool:
+    """Whether the certificate phones install may vouch for `address`."""
+    return any(ipaddress.ip_address(address) in network for network in PRIVATE)
+
+
 BACKDATE = datetime.timedelta(minutes=5)  # a certificate is valid from this long before it is signed, for slow clocks
 
 
@@ -256,12 +261,16 @@ def phone_authority(me: Identity) -> tuple[x509.Certificate, ec.EllipticCurvePri
 
 def browser_certificate(me: Identity, addresses: list[str]) -> str:
     """A certificate for this device's own key that a phone's browser accepts once this computer's certificate for
-    phones is installed on it (phone_authority): it names this device's addresses, serves TLS only and lasts
+    phones is installed on it (phone_authority): it names those of `addresses` that certificate may vouch for, as one
+    name outside its constraints would make a browser refuse the whole certificate, serves TLS only and lasts
     BROWSER_DAYS. PEM."""
     authority, authority_key = phone_authority(me)
     own = serialization.load_pem_private_key((me.root / "device.key").read_bytes(), password=None).public_key()
     now = datetime.datetime.now(datetime.UTC)
-    names = [x509.DNSName(hostname(me.device)), *(x509.IPAddress(ipaddress.ip_address(a)) for a in addresses)]
+    names = [
+        x509.DNSName(hostname(me.device)),
+        *(x509.IPAddress(ipaddress.ip_address(address)) for address in addresses if private(address)),
+    ]
     certificate = (
         x509.CertificateBuilder()
         .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, me.device)]))

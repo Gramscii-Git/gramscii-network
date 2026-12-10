@@ -9,10 +9,10 @@ import logging
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from aiohttp import ClientConnectorError, ClientTimeout, web
+from aiohttp import ClientConnectorError, ClientTimeout, ConnectionTimeoutError, web
 
 from . import catalogue, identity
-from .backend import Busy, Failed
+from .backend import CONNECT, Busy, Failed
 from .peers import Peer
 from .placement import RANK
 from .reports import Once
@@ -29,6 +29,8 @@ def error(status: int, message: str, kind: str) -> web.Response:
 
 
 LOCAL = frozenset({"127.0.0.1", "localhost"})  # the host names under which this device's apps reach the gateway
+# The path of a request for a model, after /v1/: words and slashes only, so it stays under /v1/ of llama-server.
+TAIL = "{tail:[a-z0-9_-]+(?:/[a-z0-9_-]+)*}"
 DECLINED = ("busy", "failed", "model_not_found")  # the refusals of `lend`, given before any work on the request
 
 
@@ -67,7 +69,7 @@ class Serving:
             url,
             data=body,
             headers={"Content-Type": "application/json"},
-            timeout=ClientTimeout(total=None, sock_connect=10, sock_read=600),
+            timeout=ClientTimeout(total=None, sock_connect=CONNECT, sock_read=600),
             **options,
         ) as upstream:
             if declinable and upstream.status in (404, 503):
@@ -96,7 +98,7 @@ class Serving:
         try:
             return await self._relay(request, f"{url}/v1/{request.match_info['tail']}", body, agent.machine.name)
         finally:
-            agent.servers.release(model)
+            agent.servers.release(model, url)
 
     def _lenders(self, model: catalogue.Model) -> list[Peer]:
         peers = self.agent.peers.values()
@@ -115,10 +117,19 @@ class Serving:
         return model, body, None
 
     async def gateway(self, request: web.Request) -> web.StreamResponse:
+        """A request of an app of this device."""
+        return await self._answer(request, here=True)
+
+    async def for_phone(self, request: web.Request) -> web.StreamResponse:
+        """A request of a phone, through the phone door: a request of the network, which this device answers itself
+        only while it lends."""
+        return await self._answer(request, here=self.agent.lending())
+
+    async def _answer(self, request: web.Request, here: bool) -> web.StreamResponse:
         model, body, refusal = await self._request(request)
         if refusal:
             return refusal
-        if self.agent.files.ready(model):
+        if here and self.agent.files.ready(model):
             try:
                 return await self._serve_here(request, model, body)
             except Busy:
@@ -137,8 +148,8 @@ class Serving:
                         ssl=self.agent.client_ssl,
                         server_hostname=identity.hostname(peer.seen.device),
                     )
-                except ClientConnectorError as failure:
-                    log.warning("%s did not answer for %s: %s", peer.state["name"], model.name, failure)
+                except (ClientConnectorError, ConnectionTimeoutError) as failure:
+                    log.warning("%s did not answer at %s for %s: %s", peer.state["name"], address, model.name, failure)
                 except Declined:
                     log.info("%s declined %s: asking the next device", peer.state["name"], model.name)
                     break
@@ -207,6 +218,6 @@ class Serving:
         """The gateway."""
         app = web.Application(client_max_size=64 << 20, middlewares=[self.local])
         app.router.add_get("/v1/models", self.models)
-        app.router.add_post("/v1/{tail:.+}", self.gateway)
+        app.router.add_post(f"/v1/{TAIL}", self.gateway)
         app.router.add_get("/network", self.network)
         return app

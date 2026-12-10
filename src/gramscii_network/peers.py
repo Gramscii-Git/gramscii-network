@@ -96,7 +96,7 @@ async def call(session: ClientSession, client_ssl, seen: Seen, method: str, path
                     said = response.reason
                 _refusals.warn(f"device {seen.device} refused {method} {path}: {said}", seen.device)
                 return None
-        except (ClientError, TimeoutError, OSError):
+        except (ClientError, TimeoutError, OSError, ValueError):  # ValueError: an answer that is not JSON
             continue
     return None
 

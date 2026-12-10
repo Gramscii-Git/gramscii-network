@@ -4,6 +4,7 @@ device's role offers them: on every device its state and the models it lends; wi
 manifest and a new network key; on the server, registrations and model files."""
 
 import logging
+import time
 from typing import TYPE_CHECKING
 
 from aiohttp import web
@@ -12,7 +13,7 @@ from . import identity, manifest, peers
 from .discovery import Seen
 from .peers import Peer
 from .reports import Once
-from .serving import error
+from .serving import TAIL, error
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -109,7 +110,7 @@ class Door:
             return error(404, "the catalogue has no such file", "not_found")
         if agent.files.ready(model):
             return web.FileResponse(agent.files.path(model))
-        if model.name not in agent.keeper.mirroring:
+        if model.name not in agent.keeper.mirroring and time.monotonic() >= agent.keeper.waiting.get(model.name, 0):
             agent.later(agent.keeper.mirror(model))
         return error(503, f"the server is still fetching {model.name}", "preparing")
 
@@ -117,7 +118,7 @@ class Door:
         role = self.agent.me.role
         app = web.Application(client_max_size=64 << 20, middlewares=[self.admitted])
         app.router.add_get("/state", self.send_state)
-        app.router.add_post("/v1/{tail:.+}", self.agent.serving.lend)
+        app.router.add_post(f"/v1/{TAIL}", self.agent.serving.lend)
         if role == "mesh":
             app.router.add_get("/catalogue", self.send_catalogue)
             app.router.add_get("/manifest", self.send_manifest)

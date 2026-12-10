@@ -101,13 +101,12 @@ async def download(names: list[str]) -> None:
                 sys.stdout.write(f"\r{name}: {100 * done // total}% of {gb(total)}")
                 sys.stdout.flush()
 
-            if me:
-                url, options = keeping.source(me, model, me.context(server=False))
-            else:
-                url, options = model.url, {}
+            places = keeping.sources(me, model, me.context(server=False)) if me else [(model.url, {})]
             try:
-                await files.fetch(model, session, url, progress, **options)
-                print(f"\r{model.name}: ready, sha256 checked")
+                if await keeping.fetch(files, model, session, places, progress):
+                    print(f"\r{model.name}: ready, sha256 checked")
+                else:
+                    print(f"{model.name}: no address of the server answers")
             except Downloading:
                 print(f"{model.name}: another process on this device is downloading it")
     if not chosen:

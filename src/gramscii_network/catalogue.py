@@ -98,6 +98,8 @@ class Model:
 
 
 def _check_arguments(flags: tuple[str, ...]) -> None:
+    if not all(isinstance(flag, str) for flag in flags):
+        raise ValueError("the llama-server arguments are not all text")
     rest = list(flags)
     while rest:
         flag, has_value, value = rest.pop(0).partition("=")
@@ -172,14 +174,17 @@ _refused = Once("refused catalogue entries")
 
 def imported(entries: list[dict], who: str | None = None) -> Catalogue:
     """Entries as another device, `who`, or catalogue.json gives them; an entry that breaks the rules above is left
-    out."""
+    out, and so is everything when they are not a list."""
+    if not isinstance(entries, list):
+        _refused.warn(f"a catalogue that is not a list refused: {type(entries).__name__}", who)
+        return Catalogue(())
     models = []
     for entry in entries:
         try:
             models.append(_model(entry))
         except KeyError as missing:
             _refused.warn(f"catalogue entry {entry.get('name')!r} refused: it has no {missing}", who)
-        except (TypeError, ValueError) as refusal:
+        except (TypeError, ValueError, OverflowError) as refusal:
             _refused.warn(f"catalogue entry refused: {refusal}", who)
     return Catalogue(tuple(sorted(models, key=lambda model: model.name)))
 

@@ -128,7 +128,11 @@ _refused = Once("refused manifest entries")
 def verified(network_pem: bytes, entries: list[dict], who: str | None = None) -> Manifest:
     """Entries as another device, `who`, or manifest.json gives them: one the network's key did not sign, or whose
     certificate does not name its device, is left out, and so is an admission whose certificate that key did not
-    sign. A revocation admits nothing, so it keeps the certificate a key since replaced signed."""
+    sign. A revocation admits nothing, so it keeps the certificate a key since replaced signed. Entries that are not a
+    list are all left out."""
+    if not isinstance(entries, list):
+        _refused.warn(f"a manifest that is not a list refused: {type(entries).__name__}", who)
+        return Manifest(())
     authority = x509.load_pem_x509_certificate(network_pem)
     kept = []
     for item in entries:

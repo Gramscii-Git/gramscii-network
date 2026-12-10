@@ -6,10 +6,10 @@ import logging
 import time
 from typing import TYPE_CHECKING
 
-from aiohttp import ClientError, ClientResponseError
+from aiohttp import ClientConnectorError, ClientError, ClientResponseError, ClientSession, ConnectionTimeoutError
 
 from . import catalogue, hardware, identity
-from .backend import Downloading
+from .backend import Downloading, Files
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -21,15 +21,25 @@ PREPARING = 30  # seconds before asking again for a file the server is still fet
 GRACE = 86400  # seconds a removed model's file stays, so a model removed by mistake comes back without a download
 
 
-def source(me: identity.Identity, model: catalogue.Model, client_ssl) -> tuple[str, dict]:
-    """Where this device downloads a model's file from: the server for a member, Hugging Face otherwise."""
+def sources(me: identity.Identity, model: catalogue.Model, client_ssl) -> list[tuple[str, dict]]:
+    """Where this device downloads a model's file from, in the order to try: each address of the server for a member,
+    Hugging Face otherwise."""
     if me.role != "member":
-        return model.url, {}
+        return [(model.url, {})]
     server = me.server
-    return (
-        f"https://{server['addresses'][0]}:{server['port']}/files/{model.sha256}",
-        {"ssl": client_ssl, "server_hostname": identity.hostname(server["device"])},
-    )
+    options = {"ssl": client_ssl, "server_hostname": identity.hostname(server["device"])}
+    return [(f"https://{address}:{server['port']}/files/{model.sha256}", options) for address in server["addresses"]]
+
+
+async def fetch(files: Files, model: catalogue.Model, session: ClientSession, places, progress=None) -> bool:
+    """Downloads the model's file from the first of `places` that can be reached; False when none can."""
+    for url, options in places:
+        try:
+            await files.fetch(model, session, url, progress, **options)
+            return True
+        except (ClientConnectorError, ConnectionTimeoutError):
+            continue
+    return False
 
 
 class Keeper:
@@ -89,10 +99,14 @@ class Keeper:
             self.waiting[model.name] = time.monotonic() + RETRY
             log.warning("%s waits %d minutes for room on the disk", model.name, RETRY // 60)
             return
-        url, options = source(agent.me, model, agent.client_ssl)
         log.info("downloading %s (%.1f GB)", model.name, model.bytes / 1e9)
         try:
-            await agent.files.fetch(model, agent.session, url, **options)
+            if not await fetch(agent.files, model, agent.session, sources(agent.me, model, agent.client_ssl)):
+                self.waiting[model.name] = time.monotonic() + RETRY
+                log.warning(
+                    "download of %s failed, retrying in %d minutes: no address answers", model.name, RETRY // 60
+                )
+                return
             log.info("%s is ready", model.name)
         except Downloading:
             pass

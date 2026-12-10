@@ -196,9 +196,9 @@ class Agent:
 
     def seen(self, device: str, seen: Seen | None) -> None:
         """What the wifi announcements say. Without a server they make the peers; a member uses them only to follow
-        the server to a new address."""
+        the server to new addresses, and keeps the ones it has when an announcement names none."""
         if self.me.role == "member":
-            if seen is not None and device == self.me.server["device"]:
+            if seen is not None and seen.addresses and device == self.me.server["device"]:
                 self.me.server["addresses"] = list(seen.addresses)
             return
         if self.me.role == "server":

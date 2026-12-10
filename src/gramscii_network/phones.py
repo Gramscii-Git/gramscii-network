@@ -29,7 +29,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import identity, pairing
 from .discovery import addresses
-from .serving import error
+from .serving import TAIL, error
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -40,6 +40,7 @@ APP = Path(__file__).parent / "web"  # the built web app
 TYPES = {".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".css": "text/css"}
 INVITATION = "invitation.json"  # written by `invite` while its invitation is open: the port it listens on
 CHALLENGE = 60  # seconds a challenge may be answered
+OPEN = 256  # challenges open at once: whoever asks for more fills no memory
 SESSION = 12 * 3600  # seconds a phone's session lasts
 ONLINE = 60  # seconds since its last report a phone counts as online
 REPORT = {"version": str, "storage": int, "memory": float, "wasm_memory": int, "gpu": str}  # what a phone reports
@@ -161,6 +162,8 @@ class Phones:
         now = time.monotonic()
         self.challenges = {key: until for key, until in self.challenges.items() if until > now}
         self.sessions = {key: held for key, held in self.sessions.items() if held[1] > now}
+        if len(self.challenges) >= OPEN:
+            return error(429, "too many challenges are open: ask again in a minute", "busy")
         challenge = base64.b64encode(secrets.token_bytes(32)).decode()
         self.challenges[challenge] = now + CHALLENGE
         return web.json_response({"challenge": challenge})
@@ -226,7 +229,7 @@ class Phones:
         app.router.add_post("/phone/report", self.report)
         app.router.add_get("/phone/network", serving.network)
         app.router.add_get("/phone/v1/models", serving.models)
-        app.router.add_post("/phone/v1/{tail:.+}", serving.gateway)
+        app.router.add_post(f"/phone/v1/{TAIL}", serving.for_phone)
         return app
 
     def page_app(self) -> web.Application:

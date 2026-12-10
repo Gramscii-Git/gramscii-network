@@ -17,6 +17,7 @@ from .catalogue import Model
 
 IDLE = 300  # seconds a model stays loaded without requests
 START = 300  # seconds a model may take to load
+CONNECT = 10  # seconds to reach an address before trying the next one
 
 
 class Busy(Exception):
@@ -122,16 +123,20 @@ class Files:
             digest, done = await asyncio.to_thread(_hashed, partial)
             if done < model.bytes:
                 headers = {"Range": f"bytes={done}-"} if done else {}
-                timeout = ClientTimeout(total=None, sock_read=120)
+                timeout = ClientTimeout(total=None, sock_connect=CONNECT, sock_read=120)
                 async with session.get(url, headers=headers, timeout=timeout, **options) as response:
                     response.raise_for_status()
                     if response.status != 206:  # the whole file came: start again
                         digest, done = hashlib.sha256(), 0
                     with partial.open("ab" if done else "wb") as out:
                         async for chunk in response.content.iter_chunked(1 << 20):
+                            done += len(chunk)
+                            if done > model.bytes:  # the disk it would fill is the owner's
+                                out.close()
+                                partial.unlink()
+                                raise ValueError(f"{model.file}: the source sends more than its {model.bytes} bytes")
                             digest.update(chunk)
                             out.write(chunk)
-                            done += len(chunk)
                             if progress:
                                 progress(done, model.bytes)
             if digest.hexdigest() != model.sha256:
@@ -223,9 +228,10 @@ class Servers:
             server.used = time.monotonic()
             return server.url
 
-    def release(self, model: Model) -> None:
+    def release(self, model: Model, url: str) -> None:
+        """Ends a request `acquire` gave `url` for; the llama-server that answers at `url` may have stopped since."""
         server = self.running.get(model.name)
-        if server is not None:
+        if server is not None and server.url == url:
             server.active -= 1
             server.used = time.monotonic()
 

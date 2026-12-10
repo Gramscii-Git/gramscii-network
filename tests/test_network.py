@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import fcntl
+import socket
 import ssl
 import time
 from dataclasses import replace
@@ -10,10 +11,24 @@ from types import SimpleNamespace
 
 import psutil
 import pytest
-from aiohttp import ClientConnectorError, ClientOSError, ClientSession, ServerDisconnectedError
+from aiohttp import ClientConnectorError, ClientOSError, ClientSession, ServerDisconnectedError, web
 from conftest import WEIGHTS, Node, created, free_port, paired, tiny_model
+from yarl import URL
 
-from gramscii_network import agent, catalogue, hardware, identity, keeping, manifest, peers, phones, reports
+from gramscii_network import (
+    agent,
+    catalogue,
+    discovery,
+    door,
+    hardware,
+    identity,
+    keeping,
+    manifest,
+    peers,
+    phones,
+    reports,
+    serving,
+)
 from gramscii_network.backend import Busy
 from gramscii_network.discovery import Seen
 from gramscii_network.hardware import GIB
@@ -490,3 +505,79 @@ async def test_the_gateway_logs_a_bounded_number_of_refused_pages_and_counts_the
     await visit(10)
     assert "7 more pages refused by the gateway in the last hour, not logged" in caplog.text
     assert "the gateway refused a page of no origin as rebound-10.example" in caplog.text
+
+
+def test_a_device_names_first_the_address_it_reaches_other_networks_from(monkeypatch):
+    found = (("en0", "192.168.1.5"), ("utun4", "100.101.102.103"), ("docker0", "172.17.0.1"), ("lo0", "127.0.0.1"))
+    interfaces = {name: [SimpleNamespace(family=socket.AF_INET, address=address)] for name, address in found}
+    monkeypatch.setattr(discovery.psutil, "net_if_addrs", lambda: interfaces)
+    monkeypatch.setattr(discovery, "_outward", lambda: "192.168.1.5")
+    assert discovery.addresses() == ["192.168.1.5", "100.101.102.103", "172.17.0.1"]
+    monkeypatch.setattr(discovery, "_outward", lambda: None)  # no route out of this network
+    assert discovery.addresses() == ["100.101.102.103", "172.17.0.1", "192.168.1.5"]
+
+
+async def test_a_device_asks_a_lender_at_its_next_address_when_one_cannot_be_reached(mesh, monkeypatch):
+    a, b, tiny = mesh
+    await b.agent.keeper.download(tiny)
+    await a.agent._mesh_round()
+    monkeypatch.setattr(serving, "CONNECT", 0.2)
+    a.agent.peers[b.me.device].seen = Seen(b.me.device, ("127.0.0.2", "127.0.0.1"), b.port)  # a VPN's address first
+    started = time.monotonic()
+    assert (await a.ask("tiny"))[:2] == (200, "Mac B")
+    assert time.monotonic() - started < 5  # it gave up the first address in CONNECT seconds
+
+
+@pytest.mark.parametrize(
+    "door_answer",
+    [
+        ("send_state", lambda: web.Response(text="{", content_type="application/json")),
+        ("send_catalogue", lambda: web.json_response(5)),
+        ("send_manifest", lambda: web.json_response(True)),
+    ],
+)
+async def test_a_device_whose_answer_is_of_another_shape_is_not_read_and_the_network_goes_on(
+    mesh, monkeypatch, door_answer
+):
+    a, b, tiny = mesh
+    handler, answer = door_answer
+
+    async def answered(self, request):
+        return answer()
+
+    monkeypatch.setattr(door.Door, handler, answered)
+    own = b.agent.state
+    monkeypatch.setattr(b.agent, "state", lambda: {**own(), "catalogue": "0" * 16, "manifest": "0" * 16})
+    await b.agent.door.reopen()
+    await a.agent._mesh_round()
+    assert a.agent.catalogue.get("tiny") and a.agent.manifest.admits(b.me.device)
+    assert (a.agent.peers[b.me.device].misses == 1) == (handler == "send_state")
+
+
+@pytest.mark.parametrize("door", ["gateway", "peer door"])
+async def test_a_request_reaches_llama_server_only_under_v1(mesh, door):
+    a, b, tiny = mesh
+    await b.agent.keeper.download(tiny)
+    await a.agent._mesh_round()
+    erase = "/v1/..%2Fslots%2F0%3Faction=erase"
+    if door == "gateway":
+        await a.agent.keeper.download(tiny)
+        async with ClientSession() as session:
+            gateway = URL(f"http://127.0.0.1:{a.gateway.port}{erase}", encoded=True)
+            async with session.post(gateway, json={"model": "tiny", "input": "ciao"}) as response:
+                assert response.status == 404
+        assert not a.servers.running
+    else:
+        seen = a.agent.peers[b.me.device].seen
+        assert (
+            await peers.call(a.agent.session, a.agent.client_ssl, seen, "POST", erase, json={"model": "tiny"}) is None
+        )
+        assert not b.servers.running
+
+
+async def test_a_download_stops_when_the_source_sends_more_than_the_file_s_size(mesh):
+    a, _, tiny = mesh
+    short = replace(tiny, bytes=tiny.bytes - 1)
+    with pytest.raises(ValueError, match="more than"):
+        await a.files.fetch(short, a.agent.session, short.url)
+    assert not a.files.partial(short).exists() and not a.files.path(short).exists()

@@ -93,3 +93,8 @@ def test_an_entry_from_another_device_reaches_nothing_but_its_own_model_file():
     assert catalogue.imported(refused).entries == ()
     allowed = _entry(name="embedding", flags=["--embedding", "--pooling", "mean", "-fa=on"])
     assert [model.name for model in catalogue.imported([allowed, *refused]).models] == ["embedding"]
+
+
+def test_entries_of_another_shape_are_refused_and_nothing_stops():
+    assert catalogue.imported([_entry(flags=[1]), _entry(bytes=float("inf"))]).entries == ()
+    assert catalogue.imported(5).entries == catalogue.imported(None).entries == ()

@@ -4,6 +4,7 @@ models or the hardware is visible to someone else on the same wifi."""
 
 import asyncio
 import ipaddress
+import socket
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -16,16 +17,29 @@ SERVICE = "_gramscii-net._tcp.local."
 
 
 def addresses() -> list[str]:
-    """This device's IPv4 addresses on its networks, without loopback and link-local ones."""
-    found = []
+    """This device's IPv4 addresses on its networks, without loopback and link-local ones: first the one it sends from
+    towards other networks, which the devices around it reach, then the others, such as a VPN's or a container
+    bridge's, which they may not."""
+    found = set()
     for entries in psutil.net_if_addrs().values():
         for entry in entries:
             if entry.family.name != "AF_INET":
                 continue
             address = ipaddress.ip_address(entry.address)
             if not (address.is_loopback or address.is_link_local):
-                found.append(entry.address)
-    return sorted(set(found))
+                found.add(entry.address)
+    first = _outward()
+    return sorted(found, key=lambda address: (address != first, address))
+
+
+def _outward() -> str | None:
+    """The address this device sends from towards other networks, None without a route there. Nothing is sent."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))  # TEST-NET-1: routed as any other network, and no one's
+        except OSError:
+            return None
+        return probe.getsockname()[0]
 
 
 @dataclass(frozen=True)

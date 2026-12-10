@@ -1,10 +1,12 @@
 """A network with a server: the real server agent and two members on loopback."""
 
+import time
+
 import pytest
 from aiohttp import ClientSession
 from conftest import Node, created, paired, tiny_model
 
-from gramscii_network import catalogue, cli, identity, manifest, peers, reports
+from gramscii_network import backend, catalogue, cli, identity, manifest, peers, reports
 from gramscii_network.discovery import Seen
 
 
@@ -196,3 +198,28 @@ async def test_a_member_reads_nothing_of_a_server_s_view_of_another_shape(office
     monkeypatch.setattr(server.agent, "view", broken)
     await a.agent._member_round()
     assert a.agent.peers == before and "the server's view is not read" in caplog.text
+
+
+async def test_a_member_downloads_through_the_address_of_the_server_it_reaches(office, monkeypatch):
+    server, (a, b), tiny = office
+    await _round(server, [a, b])
+    monkeypatch.setattr(backend, "CONNECT", 0.2)
+    a.me.server["addresses"] = ["127.0.0.2", "127.0.0.1"]  # first a container bridge's, out of the members' reach
+    a.agent.seen(server.me.device, Seen(server.me.device, (), server.port))  # an announcement that names no address
+    assert a.me.server["addresses"] == ["127.0.0.2", "127.0.0.1"]
+    started = time.monotonic()
+    await a.agent.keeper.download(tiny)
+    assert time.monotonic() - started < 5  # it gave up the first address in CONNECT seconds
+    for task in list(server.agent.background):
+        await task
+    a.agent.keeper.waiting.clear()
+    await a.agent.keeper.download(tiny)
+    assert a.files.ready(tiny)
+
+
+async def test_the_server_waits_before_fetching_again_a_file_it_could_not_fetch(office, fake_hub):
+    server, (a, b), tiny = office
+    await _round(server, [a, b])
+    server.agent.keeper.waiting["tiny"] = time.monotonic() + 600  # its last fetch failed
+    await a.agent.keeper.download(tiny)
+    assert not server.agent.background and fake_hub == []

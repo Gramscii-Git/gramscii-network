@@ -7,6 +7,7 @@ import datetime
 import ipaddress
 import json
 import ssl
+from dataclasses import replace
 
 import pytest
 from aiohttp import ClientSession
@@ -53,7 +54,8 @@ class Phone:
             async with session.request(
                 method, f"{self.base}{path}", ssl=self.trust, headers=headers, **options
             ) as response:
-                return response.status, await response.json()
+                json_answer = response.content_type == "application/json"
+                return response.status, await response.json() if json_answer else await response.text()
 
     def sign(self, challenge: str) -> str:
         return base64.b64encode(self.key.sign(base64.b64decode(challenge), ec.ECDSA(hashes.SHA256()))).decode()
@@ -252,3 +254,37 @@ async def test_after_a_new_network_key_a_phone_signs_in_without_installing_anyth
         await peers.rekey(node.me, session, set(), [], {})
     await node.agent.rekeyed()
     assert await phone.sign_in() == 200
+
+
+async def test_a_phone_reaches_the_phone_door_of_a_computer_with_a_vpn_and_a_public_address(home, monkeypatch):
+    node, _ = home
+    monkeypatch.setattr(phones, "addresses", lambda: ["100.101.102.103", "192.168.1.5", "203.0.113.7"])
+    await node.agent.phones.open("127.0.0.1", node.settings.phone_port, node.settings.certificate_port)
+    status, answer = await Phone(node).call("GET", "/phone/challenge")
+    assert status == 200 and answer["challenge"]
+    certificate = x509.load_pem_x509_certificate((node.me.root / "browser.pem").read_bytes())
+    names = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert sorted(map(str, names.get_values_for_type(x509.IPAddress))) == ["127.0.0.1", "192.168.1.5"]
+
+
+async def test_a_phone_s_request_is_the_network_s_so_a_computer_that_does_not_lend_passes_it_on(home):
+    node, tiny = home
+    await node.agent.keeper.download(tiny)
+    phone = Phone(node)
+    await phone.pair()
+    await phone.sign_in()
+    asked = {"model": "tiny", "input": "ciao"}
+    node.agent.settings = replace(node.agent.settings, lend="never")
+    assert (await phone.call("POST", "/phone/v1/embeddings", json=asked))[0] == 503  # no other device holds it
+    assert not node.servers.running
+    assert (await node.ask("tiny"))[0] == 200  # the computer's own apps it serves whatever it lends
+    node.agent.settings = replace(node.agent.settings, lend="always")
+    assert (await phone.call("POST", "/phone/v1/embeddings", json=asked))[0] == 200
+    assert (await phone.call("POST", "/phone/v1/..%2Fslots%2F0%3Faction=erase", json=asked))[0] == 404
+
+
+async def test_the_challenges_open_at_once_are_bounded(home, monkeypatch):
+    node, _ = home
+    monkeypatch.setattr(phones, "OPEN", 2)
+    phone = Phone(node)
+    assert [(await phone.call("GET", "/phone/challenge"))[0] for _ in range(3)] == [200, 200, 429]

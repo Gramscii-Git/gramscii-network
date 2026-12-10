@@ -43,6 +43,11 @@ def here(root) -> tuple[hardware.Hardware, Device, Files]:
     return machine, own, files
 
 
+def _for_phones() -> str:
+    """The address a phone opens: the first of this device's that its certificate for phones vouches for."""
+    return next((address for address in addresses() if identity.private(address)), "<this address>")
+
+
 def _when(moment: str) -> str:
     """A manifest's UTC moment in this device's local time."""
     utc = datetime.datetime.strptime(moment, manifest.MOMENT).replace(tzinfo=datetime.UTC)
@@ -103,7 +108,8 @@ async def invite() -> None:
     print(
         f"Invitation to {me.network!r} open for {pairing.WINDOW // 60} minutes: run `gramscii-network join` on the"
         f" new computer. Where devices cannot find each other, run `gramscii-network join --address {here}:{port}`."
-        f" On a phone, open https://{here}:{settings.phone_port} (`gramscii-network phone` shows the first steps)."
+        f" On a phone, open https://{_for_phones()}:{settings.phone_port} (`gramscii-network phone` shows the first"
+        " steps)."
     )
     try:
         paired = await asyncio.wait_for(invitation.done, pairing.WINDOW)
@@ -159,7 +165,7 @@ def phone(args) -> None:
             "Start this computer first (`gramscii-network start`): it makes the certificate phones install."
         )
     settings = identity.settings(root)
-    here = (addresses() or ["<this address>"])[0]
+    here = _for_phones()
     print(f"To add a phone to {me.network!r}, with this computer running (`gramscii-network start`):")
     print(f"1. On the phone, open http://{here}:{settings.certificate_port} and install this computer's certificate.")
     print("   Before trusting it, check that its SHA-256 fingerprint, in its details on the phone, is:")

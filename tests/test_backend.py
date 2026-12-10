@@ -39,13 +39,13 @@ async def test_a_model_frees_its_memory_for_another_once_its_request_ends(tmp_pa
     chat, embeddings = model("chat"), model("embeddings")
     pool = servers(tmp_path, chat.memory + embeddings.memory // 2)
     try:
-        await pool.acquire(chat)
+        url = await pool.acquire(chat)
         try:
             await pool.acquire(embeddings)
             raise AssertionError("embeddings loaded while chat was serving a request")
         except Busy:
             pass
-        pool.release(chat)
+        pool.release(chat, url)
         await pool.acquire(embeddings)
         assert list(pool.running) == ["embeddings"]
     finally:
@@ -72,3 +72,17 @@ def test_a_llama_server_that_stopped_before_it_was_measured_takes_no_processor_t
     held = servers(tmp_path, 1024 * MIB)
     held.running["tiny"] = Running(model("tiny"), None, "http://127.0.0.1:1", meter=None)
     assert held.cpu() == 0.0
+
+
+async def test_a_request_that_ends_after_its_llama_server_died_leaves_the_new_one_busy(tmp_path):
+    chat = model("chat")
+    pool = servers(tmp_path, chat.memory * 2)
+    try:
+        crashed = await pool.acquire(chat)
+        pool.running["chat"].process.kill()
+        await pool.running["chat"].process.wait()  # it dies while it answers the first request
+        await pool.acquire(chat)  # a second request starts a new one
+        pool.release(chat, crashed)  # the first request ends, with an error
+        assert pool.running["chat"].active == 1  # the new one still serves the second
+    finally:
+        await pool.close()
