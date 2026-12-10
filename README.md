@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.6.7** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.6.8** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -266,9 +266,10 @@ compiled to WebAssembly. Nothing is installed from a store. In a network with a 
   own P-256 key, made in the browser, which never leaves it.
 - **Each visit opens a session.** The phone signs a challenge from the computer with its key. The computer checks the
   signature with the certificate the manifest declares for that phone and opens a session for 12 hours. A revoked
-  phone loses its session at once. An address holds at most 4 challenges open, a new one replacing its oldest, and
-  at most 4096 are open in all, the oldest giving way: whoever asks for more fills no memory, and from one address
-  takes no other phone's place.
+  phone loses its session at once. A challenge carries until when it may be answered, signed with a key only that
+  computer holds, so the computer keeps none it gives: whoever asks for challenges, from however many addresses,
+  fills no memory and takes no phone's place. It remembers only those a phone of the network signed, for their 60
+  seconds, so each opens one session.
 - **What a phone does.** It sees the computers, what they hold and the phones online. It asks the network's models,
   and the answer appears as it is written; the computer it reaches answers it itself only while it lends. It reports
   what it could hold, measured in the browser: the storage the browser grants the page, the memory, the WebAssembly
@@ -292,7 +293,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.6.7/gramscii_network-0.6.7-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.6.8/gramscii_network-0.6.8-py3-none-any.whl
 gramscii-network --version
 ```
 
@@ -455,7 +456,7 @@ valid one it gets 401.
 |---|---|
 | `GET /` and the app's files | the web app |
 | `POST /pair/commit`, `POST /pair/reveal` | pairing, passed to the open invitation; 409 `closed` when there is none |
-| `GET /phone/challenge` | a challenge, valid once for 60 seconds; an address holds at most 4, and all at most 4096, a new one replacing the oldest |
+| `GET /phone/challenge` | a challenge, valid once for 60 seconds, signed by the computer, which keeps none |
 | `POST /phone/session` | `{device, challenge, signature}`, the signature ECDSA P-256 SHA-256 in DER and base64: a token for 12 hours |
 | `POST /phone/report` | what the phone could hold |
 | `GET /phone/network` | the gateway's `/network`, with the phones online |
@@ -502,10 +503,10 @@ files with real sha256 digests. They cover:
 - revoking a device, with a server and without one, where the new key reaches only the devices that answer;
 - the server's registration and file mirror, a member that downloads through the server's address it reaches, and a
   server that waits before fetching again a file it could not fetch;
-- phones: pairing through the phone door, sessions and their refusals, challenges bounded for each address, revocation,
-  reports and the gateway, served by their computer only while it lends, the refusal at the door between computers, a
-  certificate for phones that a site on the internet cannot use, and a phone door's certificate that a VPN's or a public
-  address does not spoil;
+- phones: pairing through the phone door, sessions and their refusals, challenges the computer keeps none of,
+  revocation, reports and the gateway, served by their computer only while it lends, the refusal at the door between
+  computers, a certificate for phones that a site on the internet cannot use, and a phone door's certificate that a
+  VPN's or a public address does not spoil;
 - memory: one start at a time, a model still loading counted as in use, the owner's graphics card memory left;
 - the gateway passing a request on when a device has no memory, cannot load the model or declines, refusing the
   pages of other sites, and every door reaching only `/v1/` of llama-server;

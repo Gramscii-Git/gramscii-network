@@ -6,7 +6,9 @@ import base64
 import datetime
 import ipaddress
 import json
+import secrets
 import ssl
+import struct
 import time
 from dataclasses import replace
 
@@ -284,19 +286,26 @@ async def test_a_phone_s_request_is_the_network_s_so_a_computer_that_does_not_le
     assert (await phone.call("POST", "/phone/v1/..%2Fslots%2F0%3Faction=erase", json=asked))[0] == 404
 
 
-async def test_one_address_holds_a_few_challenges_and_takes_no_other_phone_s_place(home):
+async def test_the_door_keeps_no_challenge_it_gives_and_takes_only_its_own_unexpired(home, monkeypatch):
     node, _ = home
     door = node.agent.phones
-    door.challenges["elsewhere"] = ("192.168.1.7", time.monotonic() + 60)  # another phone's, not answered yet
     phone = Phone(node)
-    asked = [(await phone.call("GET", "/phone/challenge"))[1]["challenge"] for _ in range(phones.PER_ADDRESS + 2)]
-    assert set(door.challenges) == {"elsewhere", *asked[-phones.PER_ADDRESS :]}  # the oldest of this address gave way
+    await phone.pair()
 
+    def held() -> dict[str, int]:
+        return {name: len(value) for name, value in vars(door).items() if isinstance(value, dict | list | set)}
 
-async def test_the_challenges_open_at_once_are_bounded_whatever_the_addresses(home):
-    node, _ = home
-    door = node.agent.phones
-    later = time.monotonic() + 60
-    door.challenges = {f"from {n}": (f"10.0.{n // 256}.{n % 256}", later) for n in range(phones.OPEN)}
-    challenge = (await Phone(node).call("GET", "/phone/challenge"))[1]["challenge"]
-    assert len(door.challenges) == phones.OPEN and challenge in door.challenges and "from 0" not in door.challenges
+    before = held()
+    for _ in range(50):
+        assert (await phone.call("GET", "/phone/challenge"))[0] == 200
+    assert held() == before  # whoever asks, from wherever, fills nothing and pushes no phone out
+    _, answer = await phone.call("GET", "/phone/challenge")
+    raw = base64.b64decode(answer["challenge"])
+    later = struct.pack(">d", time.monotonic() + 3600) + raw[8:]  # a deadline the phone pushed on
+    for challenge in (base64.b64encode(later).decode(), base64.b64encode(secrets.token_bytes(56)).decode(), "?"):
+        signed = {"device": phone.device, "challenge": challenge, "signature": phone.sign(challenge)}
+        assert (await phone.call("POST", "/phone/session", json=signed))[0] == 403
+    late = time.monotonic() + phones.CHALLENGE + 1
+    monkeypatch.setattr(phones.time, "monotonic", lambda: late)
+    signed = {"device": phone.device, "challenge": answer["challenge"], "signature": phone.sign(answer["challenge"])}
+    assert (await phone.call("POST", "/phone/session", json=signed))[0] == 403

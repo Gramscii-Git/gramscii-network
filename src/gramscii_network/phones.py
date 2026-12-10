@@ -12,11 +12,13 @@ Through the door a phone sees the network as the gateway does and asks its model
 
 import base64
 import hashlib
+import hmac
 import html
 import json
 import logging
 import secrets
 import ssl
+import struct
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -40,8 +42,6 @@ APP = Path(__file__).parent / "web"  # the built web app
 TYPES = {".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".css": "text/css"}
 INVITATION = "invitation.json"  # written by `invite` while its invitation is open: the port it listens on
 CHALLENGE = 60  # seconds a challenge may be answered
-PER_ADDRESS = 4  # challenges open at once for one address: a new one replaces its oldest
-OPEN = 4096  # challenges open at once in all: past that the oldest gives way, so many addresses fill no memory either
 SESSION = 12 * 3600  # seconds a phone's session lasts
 ONLINE = 60  # seconds since its last report a phone counts as online
 REPORT = {"version": str, "storage": int, "memory": float, "wasm_memory": int, "gpu": str}  # what a phone reports
@@ -72,8 +72,12 @@ def _reported(data: dict) -> dict:
 class Phones:
     def __init__(self, agent: "Agent"):
         self.agent = agent
-        # challenge -> the address that asked, until when; all last CHALLENGE seconds, so the oldest come first
-        self.challenges: dict[str, tuple[str, float]] = {}
+        # A challenge carries until when it may be answered, signed with this key, so the door keeps none it gave:
+        # who is not a phone of the network fills no memory and takes no phone's place, from however many addresses.
+        self.key = secrets.token_bytes(32)
+        self.used: dict[
+            str, float
+        ] = {}  # challenge a phone has opened a session with -> until when it could be answered
         self.sessions: dict[str, tuple[str, float]] = {}  # token -> phone, until when
         self.reports: dict[str, dict] = {}  # phone -> its last report, with when it came
         self.runners: list[web.AppRunner] = []
@@ -161,26 +165,30 @@ class Phones:
     # Sessions.
 
     async def challenge(self, request: web.Request) -> web.Response:
-        now = time.monotonic()
-        self.challenges = {key: held for key, held in self.challenges.items() if held[1] > now}
-        self.sessions = {key: held for key, held in self.sessions.items() if held[1] > now}
-        address = request.remote or ""
-        own = [key for key, (asker, _) in self.challenges.items() if asker == address]
-        for key in own[: max(0, len(own) - PER_ADDRESS + 1)]:
-            del self.challenges[key]
-        while len(self.challenges) >= OPEN:
-            del self.challenges[next(iter(self.challenges))]
-        challenge = base64.b64encode(secrets.token_bytes(32)).decode()
-        self.challenges[challenge] = (address, now + CHALLENGE)
+        """Until when it may be answered, 16 random bytes and their HMAC under this door's key, in base64."""
+        told = struct.pack(">d", time.monotonic() + CHALLENGE) + secrets.token_bytes(16)
+        challenge = base64.b64encode(told + hmac.digest(self.key, told, "sha256")).decode()
         return web.json_response({"challenge": challenge})
+
+    def _until(self, challenge) -> float:
+        """Until when a challenge this door gave may be answered; 0 for any other."""
+        try:
+            raw = base64.b64decode(challenge, validate=True)
+        except (TypeError, ValueError):
+            return 0
+        told, mac = raw[:24], raw[24:]
+        if len(raw) != 56 or not hmac.compare_digest(mac, hmac.digest(self.key, told, "sha256")):
+            return 0
+        return struct.unpack(">d", told[:8])[0]
 
     async def session(self, request: web.Request) -> web.Response:
         """A phone proves itself by signing a challenge (ECDSA P-256, SHA-256, DER) with the key the manifest declares
         for it; it gets a token for SESSION seconds."""
         data = await request.json()
         device, challenge, signature = data.get("device"), data.get("challenge"), data.get("signature")
-        until = self.challenges.pop(challenge, ("", 0))[1] if isinstance(challenge, str) else 0
-        if until < time.monotonic():
+        now = time.monotonic()
+        until = self._until(challenge) if isinstance(challenge, str) else 0
+        if until < now:
             return error(403, "the challenge is unknown or expired: ask for a new one", "forbidden")
         self.agent.reread_manifest()  # an invitation on this computer may have just declared the phone
         entry = self.agent.manifest.get(device) if isinstance(device, str) else None
@@ -193,8 +201,13 @@ class Phones:
             )
         except (InvalidSignature, TypeError, ValueError):
             return error(403, "the signature does not match this phone's key", "forbidden")
+        self.used = {key: held for key, held in self.used.items() if held > now}
+        if challenge in self.used:
+            return error(403, "the challenge is unknown or expired: ask for a new one", "forbidden")
+        self.used[challenge] = until
+        self.sessions = {key: held for key, held in self.sessions.items() if held[1] > now}
         token = secrets.token_urlsafe(32)
-        self.sessions[token] = (device, time.monotonic() + SESSION)
+        self.sessions[token] = (device, now + SESSION)
         return web.json_response({"token": token, "network": self.agent.me.network, "name": entry.name})
 
     @web.middleware
