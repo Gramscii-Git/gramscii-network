@@ -1,0 +1,54 @@
+"""gramscii-network: devices on one private network share their local AI models."""
+
+import argparse
+import asyncio
+
+from .. import __version__
+from .models import add, download, list_models, remove, search
+from .network import create, devices, invite, join, revoke, start, status
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="gramscii-network", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"gramscii-network {__version__}")
+    commands = parser.add_subparsers(required=True)
+    command = commands.add_parser("create", help="make a new network on this device")
+    command.add_argument("name", nargs="?", default="home")
+    command.add_argument("--server", action="store_true", help="this device is the network's server")
+    command.set_defaults(run=create)
+    commands.add_parser("invite", help="let one new device join").set_defaults(run=lambda a: asyncio.run(invite()))
+    command = commands.add_parser("join", help="join a network that invited this device")
+    command.add_argument("--address", help="the invitation's address, where devices cannot find each other")
+    command.set_defaults(run=lambda a: asyncio.run(join(a.address)))
+    commands.add_parser("start", help="run this device in the network").set_defaults(run=start)
+    commands.add_parser("devices", help="the devices the manifest admits, and those revoked").set_defaults(run=devices)
+    command = commands.add_parser("revoke", help="take a device out of the network")
+    command.add_argument("device", help="its id, or its name when no other device has it")
+    command.add_argument("--yes", action="store_true", help="do not ask before going ahead")
+    command.set_defaults(run=lambda a: asyncio.run(revoke(a.device, a.yes)))
+    commands.add_parser("status", help="what the network holds, or what fits here").set_defaults(run=status)
+    command = commands.add_parser("search", help="find open GGUF models on Hugging Face")
+    command.add_argument("words")
+    command.add_argument("--limit", type=int, default=10)
+    command.set_defaults(run=lambda a: asyncio.run(search(a.words, a.limit)))
+    command = commands.add_parser("add", help="add a Hugging Face model to the network's catalogue")
+    command.add_argument("repository", help="for example ggml-org/gemma-4-E2B-it-GGUF")
+    command.add_argument("--file", help="the GGUF file, when the repository has several")
+    command.add_argument("--name", help="the name apps ask for; the file's name by default")
+    command.add_argument("--context", type=int, default=8192, help="tokens of context (default 8192)")
+    command.add_argument(
+        "--arg",
+        action="append",
+        default=[],
+        help="a llama-server argument, repeated for each (for example --arg=--embedding)",
+    )
+    command.set_defaults(run=lambda a: asyncio.run(add(a)))
+    command = commands.add_parser("remove", help="remove a model from the network's catalogue")
+    command.add_argument("name")
+    command.set_defaults(run=remove)
+    commands.add_parser("models", help="the catalogue, and what fits on this device").set_defaults(run=list_models)
+    command = commands.add_parser("download", help="download models now (by default, this device's share)")
+    command.add_argument("names", nargs="*")
+    command.set_defaults(run=lambda a: asyncio.run(download(a.names)))
+    args = parser.parse_args()
+    args.run(args)

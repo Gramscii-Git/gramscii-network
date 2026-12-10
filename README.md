@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.1.1** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.2.0** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -21,6 +21,7 @@ This first release shows that the idea works. It runs on computers; phones are t
 - [What every device does](#what-every-device-does)
 - [How the plan is made](#how-the-plan-is-made)
 - [Security](#security)
+- [The manifest](#the-manifest)
 - [Install](#install)
 - [Quick start](#quick-start)
 - [Commands](#commands)
@@ -54,6 +55,8 @@ A network is created in one of two kinds, and keeps it.
 | The catalogue | each device holds a copy; copies merge | the server's copy is the catalogue |
 | Model files come from | Hugging Face, to each device | the server, which fetches each file from Hugging Face once |
 | Who can invite a device | any device of the network | only the server |
+| The manifest | each device holds a copy; copies merge | the server's copy is the manifest |
+| Who can revoke a device | any other device; the network then gets a new key | only the server |
 | Requests | device to device | device to device |
 | Suits | a home or a studio | an office, or a network that blocks local announcements |
 
@@ -131,6 +134,8 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
 - **The network's key.** Without a server every device holds it, so any device can invite. With a server only the
   server holds it, so no member can pass for the server.
 - **The gateway** listens on `127.0.0.1` only: other machines reach a device only through its TLS door.
+- **Every device is declared.** A device's door answers only the devices the [manifest](#the-manifest) admits,
+  each showing the very certificate it was given when it paired.
 - **Each device speaks only for itself.** What a device says of itself, and its registration with a server, are
   believed only for the device its certificate names.
 - **A shared catalogue reaches only model files.** An entry that comes from another device is kept only if:
@@ -141,9 +146,10 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
 
 **What the network does not protect yet:**
 
-- **There is no list of admitted devices.** A device's certificate is valid for ten years and cannot be revoked:
-  a lost laptop stays in the network until a new network is made.
-- **Without a server, every device can admit others,** because every device holds the network's key.
+- **Without a server, every device can admit others,** because every device holds the network's key. Every
+  admission is in the manifest, which every device holds and `devices` lists.
+- **Without a server, a device that is off when another is revoked is revoked too,** and pairs again: the new
+  network key reaches only the devices that answer.
 - **What a device says of its memory and disk is believed.** A device that overstates them is given more models,
   and the requests for them.
 - **The device that answers a request reads it.** Every device of the network must be trusted with the requests
@@ -153,10 +159,35 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
 
 ![Pairing: the new device commits to its keys, both devices show the same six digits, the owner confirms, the certificate arrives encrypted](docs/diagrams/pairing.svg)
 
-- **No device in the middle can win.** The new device commits to its key before it sees the other's. A device in
-  the middle can therefore neither pick keys that make the digits match, nor swap the key to certify.
+- **No device in the middle can win.** The new device commits to its exchange key and to its request (the public
+  key to certify, its name and its kind) before it sees the other's key. A device in the middle can therefore
+  neither pick keys that make the digits match, nor change the request.
+- **The owner sees who asks.** The device that invites shows the new device's name and kind next to the digits.
 - **One invitation, one device.** An invitation admits one device and closes after 3 minutes, after a pairing or
   after a refusal.
+
+## The manifest
+
+The manifest is the list of the devices the network admits. Every device holds a copy:
+
+| Each entry holds | |
+|---|---|
+| the device's id | twelve hexadecimal digits, given when it pairs |
+| its name and kind | as the device sent them when pairing, and its owner saw them: a `computer` or a `phone` |
+| its certificate | the very one it was given: another certificate for the same id is refused |
+| when it was admitted | and when it was revoked, once it is |
+| a signature | by the network's key, so any device may pass on an entry and none can forge one |
+
+- **Pairing declares.** The device that invites adds the new device to the manifest and hands it the manifest.
+- **Copies merge.** Without a server, devices exchange their copies, and a revocation outlasts the admission it
+  revokes. With a server, members take the server's copy.
+- **`devices`** lists every device the manifest admits, which of them are online, and the ones revoked.
+- **`revoke <device>`** takes a device out of the network:
+  - **with a server**, on the server: the server and every member refuse the device from then on;
+  - **without a server**, on any other device: since the revoked device holds the network's key too, the network
+    gets a new key. `revoke` lists the devices that will receive it and those that will be revoked too because
+    they do not answer, asks for confirmation, then hands the new key to each device over TLS. Each one reopens
+    its door with it, and the revoked device reaches nobody.
 
 ## Install
 
@@ -196,6 +227,7 @@ Then on every device:
 ```bash
 uv run gramscii-network start
 uv run gramscii-network status                             # in another terminal: devices, plan, models
+uv run gramscii-network devices                            # the devices the manifest admits
 ```
 
 **With a server**, the same steps, with `create office --server` on the server. Add models and invite devices from the
@@ -210,6 +242,8 @@ server. Where devices cannot find each other's announcements, `invite` prints th
 | `invite` | Opens an invitation for one new device, for 3 minutes. |
 | `join [--address host:port]` | Joins the network that invited this device. |
 | `start` | Runs this device in the network until stopped. |
+| `devices` | Lists the devices the manifest admits, which are online, and those revoked. |
+| `revoke <device> [--yes]` | Takes a device out of the network, by id or by name ([The manifest](#the-manifest)). |
 | `status` | Shows the devices, the plan and the models without room. When the device is not running, it shows what fits here alone. |
 | `search <words> [--limit n]` | Lists open GGUF repositories on Hugging Face, most downloaded first. |
 | `add <repository> [--file f] [--name n] [--context tokens] [--arg a]` | Adds a model to the network's catalogue, pinned to the repository's current revision and the file's sha256. |
@@ -283,6 +317,7 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 | `network.key` | the network's key, only where devices may invite (mode 600) |
 | `device.pem`, `device.key` | this device's certificate and private key (mode 600) |
 | `catalogue.json` | this device's copy of the catalogue |
+| `manifest.json` | this device's copy of the manifest |
 | `settings.toml` | the settings above |
 | `models/` | the model files, each with a `.sha256` mark once checked |
 | `logs/` | one llama-server log per model |
@@ -297,14 +332,17 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 | `POST /v1/...` | the request answered by this device or a free device holding the model |
 | `GET /network` | the devices, the plan and the models without room, as `status` shows them |
 
-**Door**, TLS with both sides' certificates, on port 8470:
+**Door**, TLS with both sides' certificates, on port 8470. It answers only devices the manifest admits, with the
+certificate they declared; any other gets 403 `not_admitted`.
 
 | Request | Who serves it | Answer |
 |---|---|---|
-| `GET /state` | every device | its id, name, version, accelerator, budgets, models ready, whether it lends now |
+| `GET /state` | every device | its id, name, kind, version, accelerator, budgets, models ready, whether it lends now |
 | `POST /v1/...` | every device | a request for a model it holds, refused while it does not lend |
 | `GET /catalogue` | devices without a server | its copy of the catalogue, for merging |
-| `POST /register` | the server | takes a member's state, answers with the devices, the plan and the catalogue |
+| `GET /manifest` | devices without a server | its copy of the manifest, for merging |
+| `POST /rekey` | devices without a server | a new network key from the device that revoked another: installed if its certificate is for this device's own key and the new manifest admits this device |
+| `POST /register` | the server | takes a member's state, answers with the devices, the plan, the catalogue and the manifest |
 | `GET /files/<file>` | the server | a model file; 503 while the server is still fetching it |
 
 **How catalogue copies merge.** Without a server, each catalogue entry carries the moment it was added or removed.
@@ -314,7 +352,6 @@ order of the exchanges.
 ## Not in this release
 
 - **Phones and browsers.** A phone does not join yet.
-- **A list of admitted devices**, and removing one device without making a new network.
 - **Models split over several files.**
 - **Windows.**
 - **Measured speed.** The plan weighs memory, disk and the kind of accelerator, not measured speed.
@@ -330,11 +367,31 @@ The tests start real agents on loopback with a stand-in for llama-server and a s
 files with real sha256 digests. They cover:
 
 - routing and TLS;
-- the refusal of anyone outside the network;
-- pairing, including a swapped key;
-- catalogue merging;
+- the refusal of anyone outside the network, and of a device the manifest does not declare;
+- pairing, including a swapped key and a name that could write to the owner's terminal;
+- catalogue and manifest merging;
+- revoking a device, with a server and without one, where the new key reaches only the devices that answer;
 - the server's registration and file mirror;
 - the plan.
+
+The code, one file for each job, under `src/gramscii_network/`:
+
+| File | Job |
+|---|---|
+| `cli/` | the commands: `network.py` for the network and its devices, `models.py` for the models |
+| `agent.py` | the program every device runs: its state, the rounds that read the network, the downloads |
+| `door.py` | the peer door, and which devices it answers |
+| `serving.py` | the gateway and lending: which device answers a request for a model |
+| `peers.py` | requests to other devices, and the new key when a device is revoked without a server |
+| `manifest.py` | the manifest: entries, signatures, merging, revocation, a new key |
+| `identity.py` | the network's key, this device's certificate and settings |
+| `pairing.py` | pairing with six digits |
+| `discovery.py` | announcements on the local network |
+| `catalogue.py` | the catalogue, and the checks on entries other devices share |
+| `hub.py` | finding models on Hugging Face and pinning them |
+| `placement.py` | the plan: which device holds which model |
+| `hardware.py` | the memory, disk and accelerator of this device |
+| `backend.py` | the model files and the llama-server processes that serve them |
 
 ## License
 

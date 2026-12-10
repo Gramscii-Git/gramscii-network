@@ -1,29 +1,28 @@
 """The program every device runs. It learns what the other devices hold, keeps the models the plan gives it, and
-serves two doors:
+opens two doors: the gateway, on 127.0.0.1 only, for the apps of this device (serving.py), and the peer door, over
+TLS, for the other devices of the network (door.py).
 
-- the gateway, on 127.0.0.1 only: any app on this device asks it for a model in the usual /v1 format, and it
-  answers from this device when it holds the model, otherwise from a free device that does;
-- the peer door, on the network, over TLS with the network's certificates: other devices ask it for the models
-  this device holds.
-
-Without a server ("mesh") every device reads every other, merges their catalogues and computes the plan itself.
-In a network with a server, members register with the server every few seconds and receive from it the other
-devices, the plan and the catalogue; they download the model files from the server, which fetches each file from
-Hugging Face once. Requests still go straight from the device that asks to the device that answers."""
+Without a server ("mesh") every device reads every other, merges their catalogues and manifests and computes the
+plan itself. In a network with a server, members register with the server every few seconds and receive from it the
+other devices, the plan, the catalogue and the manifest; they download the model files from the server, which
+fetches each file from Hugging Face once. Requests still go straight from the device that asks to the device that
+answers."""
 
 import asyncio
 import logging
 import signal
 import time
-from dataclasses import dataclass, field
 
 import psutil
-from aiohttp import ClientConnectorError, ClientError, ClientResponseError, ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientResponseError, ClientSession, web
 
-from . import __version__, catalogue, hardware, identity
-from .backend import Busy, Downloading, Files, Servers
+from . import __version__, catalogue, hardware, identity, manifest, peers
+from .backend import Downloading, Files, Servers
 from .discovery import SERVICE, Announcer, Seen, addresses
-from .placement import RANK, Device, Plan, plan
+from .door import Door
+from .peers import Peer
+from .placement import Device, Plan, plan
+from .serving import Serving
 
 log = logging.getLogger("gramscii-network")
 
@@ -32,10 +31,6 @@ MISSES = 3  # rounds without news after which a device counts as unreachable
 BUSY_LOAD = 70  # processor percent above which a "when-free" device stops lending
 RETRY = 600  # seconds before a failed download is tried again
 PREPARING = 30  # seconds before asking again for a file the server is still fetching
-
-
-def _error(status: int, message: str, kind: str) -> web.Response:
-    return web.json_response({"error": {"message": message, "type": kind}}, status=status)
 
 
 def source(me: identity.Identity, model: catalogue.Model, client_ssl) -> tuple[str, dict]:
@@ -47,14 +42,6 @@ def source(me: identity.Identity, model: catalogue.Model, client_ssl) -> tuple[s
         f"https://{server['addresses'][0]}:{server['port']}/files/{model.file}",
         {"ssl": client_ssl, "server_hostname": identity.hostname(server["device"])},
     )
-
-
-@dataclass
-class Peer:
-    seen: Seen
-    state: dict | None = None
-    misses: int = 0
-    heard: float = field(default_factory=time.monotonic)
 
 
 class Agent:
@@ -72,7 +59,8 @@ class Agent:
         self.files = files
         self.servers = servers
         self.catalogue = catalogue.load(me.root)
-        self.written = self._stamp()
+        self.manifest = manifest.load(me.root)
+        self.stamps = {name: self._stamp(name) for name in ("catalogue.json", "manifest.json", "network.pem")}
         self.peers: dict[str, Peer] = {}
         self.load = 0.0
         self.plan = Plan({}, ())
@@ -81,6 +69,11 @@ class Agent:
         self.background: set[asyncio.Task] = set()
         self.client_ssl = me.context(server=False)
         self.session: ClientSession | None = None
+        self.serving = Serving(self)
+        self.door = Door(self)
+        self.announcer: Announcer | None = None
+        self.keys = asyncio.Lock()
+        self.refused: set[str] = set()  # devices already reported as not admitted
 
     # What this device is and holds.
 
@@ -106,9 +99,11 @@ class Agent:
         return {
             "device": self.me.device,
             "name": self.machine.name,
+            "kind": "computer",
             "version": __version__,
             "network": self.me.network_id,
             "catalogue": self.catalogue.digest,
+            "manifest": self.manifest.digest,
             "accelerator": own.accelerator,
             "memory": own.memory,
             "disk": own.disk,
@@ -118,23 +113,73 @@ class Agent:
             "active": self.servers.active,
         }
 
-    # The catalogue.
+    # The catalogue, the manifest and the network's key, as files other processes write too.
 
-    def _stamp(self) -> float:
-        path = self.me.root / "catalogue.json"
-        return path.stat().st_mtime if path.exists() else 0.0
+    def _stamp(self, name: str) -> int:
+        path = self.me.root / name
+        return path.stat().st_mtime_ns if path.exists() else 0
 
     def _keep(self, new: catalogue.Catalogue) -> None:
         if new.digest != self.catalogue.digest:
             self.catalogue = new
             catalogue.save(self.me.root, new)
             log.info("catalogue: %s", ", ".join(model.name for model in new.models) or "empty")
-        self.written = self._stamp()
+        self.stamps["catalogue.json"] = self._stamp("catalogue.json")
 
-    def _reread(self) -> None:
-        """Takes in what `gramscii-network add` or `remove` wrote to catalogue.json while the agent runs."""
-        if self._stamp() != self.written:
+    def reread_manifest(self) -> None:
+        stamp = self._stamp("manifest.json")
+        if stamp != self.stamps["manifest.json"]:
+            held = manifest.load(self.me.root)
+            self._log_changes(self.manifest, held)
+            self.manifest = held
+            self.stamps["manifest.json"] = stamp
+
+    def _take_manifest(self, entries: list[dict]) -> None:
+        """Merges the entries another device passed on, when they add anything."""
+        received = manifest.verified((self.me.root / "network.pem").read_bytes(), entries)
+        if manifest.merge(self.manifest, received).digest == self.manifest.digest:
+            return
+        held = manifest.receive(self.me.root, entries)
+        self._log_changes(self.manifest, held)
+        self.manifest = held
+        self.stamps["manifest.json"] = self._stamp("manifest.json")
+
+    def _log_changes(self, before: manifest.Manifest, after: manifest.Manifest) -> None:
+        for entry in after.entries:
+            old = before.get(entry.device)
+            if entry.revoked is None and old is None:
+                log.info("manifest: %s %s [%s] admitted", entry.kind, entry.name, entry.device)
+            elif entry.revoked is not None and (old is None or old.revoked is None):
+                log.info("manifest: %s %s [%s] revoked", entry.kind, entry.name, entry.device)
+
+    async def _refresh(self) -> None:
+        """Takes in what other processes wrote while the agent runs: `add` and `remove` to the catalogue, `invite`
+        and `revoke` to the manifest, and a new network key."""
+        await self.rekeyed()
+        self.reread_manifest()
+        if self._stamp("catalogue.json") != self.stamps["catalogue.json"]:
             self._keep(catalogue.merge(self.catalogue, catalogue.load(self.me.root)))
+
+    async def rekeyed(self) -> None:
+        """When the network's key has changed (manifest.install): new TLS contexts, the door reopened with them and
+        the new network announced."""
+        async with self.keys:
+            stamp = self._stamp("network.pem")
+            if stamp == self.stamps["network.pem"]:
+                return
+            self.stamps["network.pem"] = stamp
+            self.client_ssl = self.me.context(server=False)
+            self.reread_manifest()
+            await self.door.reopen()
+            if self.announcer is not None:
+                await self.announce()
+            log.info("the network has a new key: this device's door reopened with it")
+
+    def later(self, job) -> None:
+        """Runs `job` in the background; `close` cancels it."""
+        task = asyncio.get_running_loop().create_task(job)
+        self.background.add(task)
+        task.add_done_callback(self.background.discard)
 
     # The network.
 
@@ -157,22 +202,7 @@ class Agent:
             log.info("found device %s at %s", device, ", ".join(seen.addresses))
 
     async def _call(self, seen: Seen, method: str, path: str, **options):
-        """One request to a device of the network, trying its addresses in turn; None when none answers."""
-        for address in seen.addresses:
-            try:
-                async with self.session.request(
-                    method,
-                    f"https://{address}:{seen.port}{path}",
-                    ssl=self.client_ssl,
-                    server_hostname=identity.hostname(seen.device),
-                    timeout=ClientTimeout(total=4),
-                    **options,
-                ) as response:
-                    if response.status == 200:
-                        return await response.json()
-            except (ClientError, TimeoutError, OSError):
-                continue
-        return None
+        return await peers.call(self.session, self.client_ssl, seen, method, path, **options)
 
     def replan(self) -> None:
         devices = [self.device()]
@@ -190,9 +220,9 @@ class Agent:
         self.plan = new
 
     async def _mesh_round(self) -> None:
-        peers = list(self.peers.values())
-        states = await asyncio.gather(*(self._call(peer.seen, "GET", "/state") for peer in peers))
-        for peer, state in zip(peers, states, strict=True):
+        known = list(self.peers.values())
+        states = await asyncio.gather(*(self._call(peer.seen, "GET", "/state") for peer in known))
+        for peer, state in zip(known, states, strict=True):
             if state is None:
                 peer.misses += 1
                 if peer.misses >= MISSES:
@@ -204,6 +234,13 @@ class Agent:
                 if peer.misses >= MISSES:
                     peer.state = None
                 continue
+            if state["manifest"] != self.manifest.digest:
+                entries = await self._call(peer.seen, "GET", "/manifest")
+                if entries is not None:
+                    self._take_manifest(entries)
+            if not self._admitted(peer.seen.device):
+                peer.state = None
+                continue
             peer.state, peer.misses = state, 0
             if state["catalogue"] != self.catalogue.digest:
                 entries = await self._call(peer.seen, "GET", "/catalogue")
@@ -211,8 +248,18 @@ class Agent:
                     self._keep(catalogue.merge(self.catalogue, catalogue.imported(entries)))
         self.replan()
 
-    def _view(self) -> dict:
-        """What the server tells its members: every device with its addresses, the plan and the catalogue."""
+    def _admitted(self, device: str) -> bool:
+        if self.manifest.admits(device):
+            self.refused.discard(device)
+            return True
+        if device not in self.refused:
+            self.refused.add(device)
+            log.warning("device %s is not admitted by the manifest: it is neither asked nor answered", device)
+        return False
+
+    def view(self) -> dict:
+        """What the server tells its members: every device with its addresses, the plan, the catalogue and the
+        manifest."""
         own = {"state": self.state(), "addresses": addresses(), "port": self.settings.peer_port}
         others = [
             {"state": p.state, "addresses": list(p.seen.addresses), "port": p.seen.port}
@@ -224,6 +271,7 @@ class Agent:
             "plan": {device: list(models) for device, models in self.plan.holds.items()},
             "homeless": list(self.plan.homeless),
             "catalogue": self.catalogue.export(),
+            "manifest": self.manifest.export(),
         }
 
     def _server_round(self) -> None:
@@ -231,6 +279,8 @@ class Agent:
         for device in silent:
             del self.peers[device]
             log.info("device %s left", device)
+        for device in [device for device in self.peers if not self._admitted(device)]:
+            del self.peers[device]
         self.replan()
 
     async def _member_round(self) -> None:
@@ -245,12 +295,13 @@ class Agent:
                     peer.state = None
             return
         self._keep(catalogue.imported(view["catalogue"]))
+        self._take_manifest(view["manifest"])
         self.peers = {
             entry["state"]["device"]: Peer(
                 Seen(entry["state"]["device"], tuple(entry["addresses"]), entry["port"]), entry["state"]
             )
             for entry in view["devices"]
-            if entry["state"]["device"] != self.me.device
+            if entry["state"]["device"] != self.me.device and self._admitted(entry["state"]["device"])
         }
         holds = {device: tuple(models) for device, models in view["plan"].items()}
         self._take(Plan(holds, tuple(view["homeless"])))
@@ -259,14 +310,13 @@ class Agent:
         psutil.cpu_percent(interval=None)
         while True:
             self.load = psutil.cpu_percent(interval=None)
+            await self._refresh()
             if self.me.role == "member":
                 await self._member_round()
+            elif self.me.role == "server":
+                self._server_round()
             else:
-                self._reread()
-                if self.me.role == "server":
-                    self._server_round()
-                else:
-                    await self._mesh_round()
+                await self._mesh_round()
             await asyncio.sleep(POLL)
 
     # Model files.
@@ -300,186 +350,38 @@ class Agent:
                     await self.download(model)
                     break
 
-    async def _mirror(self, model: catalogue.Model) -> None:
+    async def mirror(self, model: catalogue.Model) -> None:
+        """On the server: fetches a model file a member asked for and the plan did not give the server."""
         self.mirroring.add(model.name)
         try:
             await self.download(model)
         finally:
             self.mirroring.discard(model.name)
 
-    # Serving.
+    # Opening and closing.
 
-    async def _relay(
-        self, request: web.Request, url: str, body: bytes, answered_by: str, **options
-    ) -> web.StreamResponse:
-        async with self.session.post(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            timeout=ClientTimeout(total=None, sock_connect=10, sock_read=600),
-            **options,
-        ) as upstream:
-            response = web.StreamResponse(
-                status=upstream.status,
-                headers={
-                    "Content-Type": upstream.headers.get("Content-Type", "application/json"),
-                    "X-Gramscii-Network-Device": answered_by,
-                },
-            )
-            await response.prepare(request)
-            async for chunk in upstream.content.iter_any():
-                await response.write(chunk)
-            await response.write_eof()
-            return response
-
-    async def _serve_here(self, request: web.Request, model: catalogue.Model, body: bytes) -> web.StreamResponse:
-        try:
-            url = await self.servers.acquire(model)
-        except Busy:
-            return _error(503, f"{self.machine.name} has no free memory for {model.name} now", "busy")
-        try:
-            return await self._relay(request, f"{url}/v1/{request.match_info['tail']}", body, self.machine.name)
-        finally:
-            self.servers.release(model)
-
-    def _lenders(self, model: catalogue.Model) -> list[Peer]:
-        lenders = [p for p in self.peers.values() if p.state and p.state["lending"] and model.name in p.state["ready"]]
-        return sorted(lenders, key=lambda p: (RANK[p.state["accelerator"]], p.state["active"], p.state["device"]))
-
-    async def _request(self, request: web.Request) -> tuple[catalogue.Model | None, bytes, web.Response | None]:
-        body = await request.read()
-        try:
-            name = (await request.json()).get("model")
-        except ValueError:
-            return None, body, _error(400, "the body is not JSON", "invalid_request_error")
-        model = self.catalogue.get(name) if isinstance(name, str) else None
-        if model is None:
-            return None, body, _error(404, f"the network's catalogue has no model {name!r}", "model_not_found")
-        return model, body, None
-
-    async def gateway(self, request: web.Request) -> web.StreamResponse:
-        model, body, refusal = await self._request(request)
-        if refusal:
-            return refusal
-        if self.files.ready(model):
-            return await self._serve_here(request, model, body)
-        for peer in self._lenders(model):
-            for address in peer.seen.addresses:
-                try:
-                    return await self._relay(
-                        request,
-                        f"https://{address}:{peer.seen.port}/v1/{request.match_info['tail']}",
-                        body,
-                        peer.state["name"],
-                        ssl=self.client_ssl,
-                        server_hostname=identity.hostname(peer.seen.device),
-                    )
-                except ClientConnectorError as error:
-                    log.warning("%s did not answer for %s: %s", peer.state["name"], model.name, error)
-        return _error(503, f"no free device on the network holds {model.name} now", "unavailable")
-
-    async def lend(self, request: web.Request) -> web.StreamResponse:
-        model, body, refusal = await self._request(request)
-        if refusal:
-            return refusal
-        if not self.files.ready(model):
-            return _error(404, f"{self.machine.name} does not hold {model.name}", "model_not_found")
-        if not self.lending():
-            return _error(503, f"{self.machine.name} is busy with its owner's work", "busy")
-        return await self._serve_here(request, model, body)
-
-    async def models(self, request: web.Request) -> web.Response:
-        where: dict[str, list[str]] = {name: [self.machine.name] for name in self.ready()}
-        for peer in self.peers.values():
-            if peer.state and peer.state["lending"]:
-                for name in peer.state["ready"]:
-                    where.setdefault(name, []).append(peer.state["name"])
-        return web.json_response(
-            {
-                "object": "list",
-                "data": [
-                    {"id": model.name, "object": "model", "owned_by": "gramscii-network", "devices": where[model.name]}
-                    for model in self.catalogue.models
-                    if model.name in where
-                ],
-            }
+    async def announce(self) -> None:
+        """Announces this device on the wifi under the network's current id."""
+        if self.announcer is not None:
+            await self.announcer.stop()
+        network = self.me.network_id
+        self.announcer = Announcer(
+            SERVICE, self.me.device, self.settings.peer_port, {"network": network}, network, self.seen
         )
+        await self.announcer.start()
 
-    async def network(self, request: web.Request) -> web.Response:
-        names = {self.me.device: self.machine.name}
-        names.update({p.state["device"]: p.state["name"] for p in self.peers.values() if p.state})
-        return web.json_response(
-            {
-                "network": self.me.network,
-                "role": self.me.role,
-                "devices": [self.state()] + [p.state for p in self.peers.values() if p.state],
-                "unreachable": sorted(device for device, peer in self.peers.items() if not peer.state),
-                "plan": [
-                    {"device": device, "name": names.get(device, "?"), "models": list(models)}
-                    for device, models in sorted(self.plan.holds.items())
-                ],
-                "homeless": list(self.plan.homeless),
-            }
-        )
-
-    async def peer_state(self, request: web.Request) -> web.Response:
-        return web.json_response(self.state())
-
-    async def peer_catalogue(self, request: web.Request) -> web.Response:
-        return web.json_response(self.catalogue.export())
-
-    async def register(self, request: web.Request) -> web.Response:
-        data = await request.json()
-        state = data["state"]
-        device = state["device"]
-        if state["network"] != self.me.network_id or device == self.me.device:
-            return _error(400, "this registration is not for this network's server", "invalid_request_error")
-        if device != identity.device_of(request.transport.get_extra_info("ssl_object").getpeercert()):
-            log.warning(
-                "a device registering from %s spoke for %s, which its certificate does not name", request.remote, device
-            )
-            return _error(403, "a device registers only as the device its certificate names", "forbidden")
-        if device not in self.peers:
-            log.info("device %s registered from %s", state["name"], request.remote)
-        self.peers[device] = Peer(Seen(device, (request.remote,), int(data["port"])), state)
-        self.replan()
-        return web.json_response(self._view())
-
-    async def mirror(self, request: web.Request) -> web.StreamResponse:
-        model = self.catalogue.by_file(request.match_info["file"])
-        if model is None:
-            return _error(404, "the catalogue has no such file", "not_found")
-        if self.files.ready(model):
-            return web.FileResponse(self.files.path(model))
-        if model.name not in self.mirroring:
-            task = asyncio.get_running_loop().create_task(self._mirror(model))
-            self.background.add(task)
-            task.add_done_callback(self.background.discard)
-        return _error(503, f"the server is still fetching {model.name}", "preparing")
-
-    def gateway_app(self) -> web.Application:
-        app = web.Application(client_max_size=64 << 20)
-        app.router.add_get("/v1/models", self.models)
-        app.router.add_post("/v1/{tail:.+}", self.gateway)
-        app.router.add_get("/network", self.network)
-        return app
-
-    def peer_app(self) -> web.Application:
-        app = web.Application(client_max_size=64 << 20)
-        app.router.add_get("/state", self.peer_state)
-        app.router.add_post("/v1/{tail:.+}", self.lend)
-        if self.me.role == "mesh":
-            app.router.add_get("/catalogue", self.peer_catalogue)
-        if self.me.role == "server":
-            app.router.add_post("/register", self.register)
-            app.router.add_get("/files/{file}", self.mirror)
-        return app
+    async def close(self) -> None:
+        for task in list(self.background):
+            task.cancel()
+        if self.announcer is not None:
+            await self.announcer.stop()
+        await self.door.close()
 
 
-async def _site(app: web.Application, host: str, port: int, ssl=None) -> web.AppRunner:
+async def _site(app: web.Application, host: str, port: int) -> web.AppRunner:
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
-    await web.TCPSite(runner, host, port, ssl_context=ssl).start()
+    await web.TCPSite(runner, host, port).start()
     return runner
 
 
@@ -491,12 +393,11 @@ async def run(root) -> None:
     servers = Servers(files, hardware.memory_budget(machine, settings.max_memory), settings.llama_server, root / "logs")
     agent = Agent(me, settings, machine, files, servers)
     agent.session = ClientSession()
-    runners = [
-        await _site(agent.gateway_app(), "127.0.0.1", settings.gateway_port),
-        await _site(agent.peer_app(), "0.0.0.0", settings.peer_port, me.context(server=True)),
-    ]
-    announcer = Announcer(SERVICE, me.device, settings.peer_port, {"network": me.network_id}, me.network_id, agent.seen)
-    await announcer.start()
+    if not agent.manifest.admits(me.device):
+        raise SystemExit("The manifest does not admit this device: it was revoked, or the network predates manifests.")
+    gateway = await _site(agent.serving.app(), "127.0.0.1", settings.gateway_port)
+    await agent.door.open("0.0.0.0", settings.peer_port)
+    await agent.announce()
     tasks = [asyncio.create_task(job) for job in (agent.watch(), agent.fetch(), servers.reap())]
     kind = {"mesh": "without a server", "server": "as its server", "member": "with a server"}[me.role]
     log.info(
@@ -513,8 +414,7 @@ async def run(root) -> None:
     await stop.wait()
     for task in tasks:
         task.cancel()
-    await announcer.stop()
+    await agent.close()
     await servers.close()
-    for runner in runners:
-        await runner.cleanup()
+    await gateway.cleanup()
     await agent.session.close()

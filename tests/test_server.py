@@ -2,18 +2,19 @@
 
 import pytest
 from aiohttp import ClientSession
-from conftest import Node, paired, tiny_model
+from conftest import Node, created, paired, tiny_model
 
-from gramscii_network import catalogue, cli, identity
+from gramscii_network import catalogue, cli, identity, manifest, peers
+from gramscii_network.discovery import Seen
 
 
 @pytest.fixture
 async def office(tmp_path, fake_hub, monkeypatch):
     tiny = await tiny_model("tiny", "tiny-Q4_K_M.gguf")
-    server_identity = identity.create(tmp_path / "s", "office", server=True)
+    server_identity = created(tmp_path / "s", "office", server=True)
     catalogue.save(server_identity.root, catalogue.Catalogue(()).put(tiny))
     server = await Node(server_identity, "Server", lend="never").start()
-    address = {"device": server_identity.device, "addresses": ["127.0.0.1"], "port": server.door.port}
+    address = {"device": server_identity.device, "addresses": ["127.0.0.1"], "port": server.port}
     members = []
     for name in ("Mac A", "Mac B"):
         me = paired(tmp_path / name.replace(" ", ""), server_identity, dict(address))
@@ -59,7 +60,7 @@ async def test_a_member_downloads_from_the_server_which_fetches_each_file_from_t
 async def test_requests_go_from_member_to_member(office):
     server, (a, b), tiny = office
     await _round(server, [a, b])
-    for task in [server.agent._mirror(tiny)]:
+    for task in [server.agent.mirror(tiny)]:
         await task
     await b.agent.download(tiny)
     await _round(server, [a, b])
@@ -87,13 +88,30 @@ async def test_the_catalogue_is_changed_only_on_the_server(office, monkeypatch):
 async def test_a_member_registers_only_as_the_device_its_certificate_names(office):
     server, (a, b), _ = office
     await _round(server, [a, b])
-    impostor = {"state": {**a.agent.state(), "device": b.me.device}, "port": a.door.port}
+    impostor = {"state": {**a.agent.state(), "device": b.me.device}, "port": a.port}
     async with ClientSession() as session:
         async with session.post(
-            f"https://127.0.0.1:{server.door.port}/register",
+            f"https://127.0.0.1:{server.port}/register",
             json=impostor,
             ssl=a.me.context(server=False),
             server_hostname=identity.hostname(server.me.device),
         ) as response:
             assert response.status == 403
-    assert server.agent.peers[b.me.device].seen.port == b.door.port
+    assert server.agent.peers[b.me.device].seen.port == b.port
+
+
+async def test_a_revoked_member_is_refused_by_the_server_and_by_the_other_members(office):
+    server, (a, b), _ = office
+    await _round(server, [a, b])
+    manifest.revoke(server.me, b.me.device)
+    await server.agent._refresh()
+    await _round(server, [a, b])
+    assert b.me.device not in server.agent.peers and b.me.device not in a.agent.peers
+    assert b.me.device not in server.agent.plan.holds
+    registration = {"state": b.agent.state(), "port": b.port}
+    at_server = Seen(server.me.device, ("127.0.0.1",), server.port)
+    at_a = Seen(a.me.device, ("127.0.0.1",), a.port)
+    assert (
+        await peers.call(b.agent.session, b.agent.client_ssl, at_server, "POST", "/register", json=registration) is None
+    )
+    assert await peers.call(b.agent.session, b.agent.client_ssl, at_a, "GET", "/state") is None

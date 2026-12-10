@@ -1,0 +1,245 @@
+"""The commands about the network and its devices: create, invite, join, devices, revoke, start and status."""
+
+import asyncio
+import datetime
+import json
+import logging
+import socket
+import urllib.error
+import urllib.request
+
+from aiohttp import ClientSession, web
+from zeroconf import IPVersion
+
+from .. import agent, catalogue, hardware, identity, manifest, pairing, peers
+from ..backend import Files
+from ..discovery import SERVICE, Announcer, Seen, addresses, browse
+from ..placement import Device, plan
+
+GB = 1e9
+
+
+def gb(value: int) -> str:
+    return f"{value / GB:.1f} GB"
+
+
+def running(root) -> dict | None:
+    """The running agent's view of the network, or None when the agent is not running on this device."""
+    port = identity.settings(root).gateway_port if (root / "settings.toml").exists() else 8471
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/network", timeout=5) as response:
+            return json.load(response)
+    except (urllib.error.URLError, TimeoutError):
+        return None
+
+
+def here(root) -> tuple[hardware.Hardware, Device, Files]:
+    files = Files(root / "models")
+    machine = hardware.detect(files.root)
+    max_memory = identity.settings(root).max_memory if (root / "settings.toml").exists() else None
+    held = files.held(catalogue.load(root).models)
+    own = Device(
+        "this", machine.accelerator, hardware.memory_budget(machine, max_memory), hardware.disk_budget(machine, held)
+    )
+    return machine, own, files
+
+
+def _when(moment: str) -> str:
+    """A manifest's UTC moment in this device's local time."""
+    utc = datetime.datetime.strptime(moment, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=datetime.UTC)
+    return utc.astimezone().strftime("%d %b %Y %H:%M")
+
+
+def create(args) -> None:
+    root = identity.home()
+    me = manifest.create(root, args.name, args.server, hardware.detect(root / "models").name)
+    kind = "with this device as its server" if args.server else "without a server"
+    print(f"Network {me.network!r} created on this device, {kind} ({me.root}).")
+    print(
+        "Choose its models with `gramscii-network search` and `gramscii-network add`, start it with"
+        " `gramscii-network start`, and add a device with `gramscii-network invite` here and"
+        " `gramscii-network join` there."
+    )
+
+
+async def invite() -> None:
+    root = identity.home()
+    me = identity.load(root)
+    if not me.invites:
+        raise SystemExit("In a network with a server, new devices are invited from the server.")
+    settings = identity.settings(root)
+    name = hardware.detect(root / "models").name
+    server = (
+        {"device": me.device, "addresses": addresses(), "port": settings.peer_port} if me.role == "server" else None
+    )
+
+    async def confirm(digits: str, request: dict) -> bool:
+        print(f"\nThe {request['kind']} {request['name']!r} asks to join and shows a code.")
+        print(f"This device's code is: {digits}")
+        answer = await asyncio.to_thread(input, "Are the two codes the same? [y/N] ")
+        return answer.strip().lower() in ("y", "yes")
+
+    invitation = pairing.Invitation(lambda request: manifest.welcome(me, request, server), confirm)
+    runner = web.AppRunner(invitation.app(), access_log=None)
+    await runner.setup()
+    listener = socket.socket()
+    listener.bind(("0.0.0.0", 0))
+    port = listener.getsockname()[1]
+    await web.SockSite(runner, listener).start()
+    announcer = Announcer(
+        pairing.SERVICE, me.device, port, {"name": name, "network_name": me.network}, None, lambda device, seen: None
+    )
+    await announcer.start()
+    print(
+        f"Invitation to {me.network!r} open for {pairing.WINDOW // 60} minutes: run `gramscii-network join` on the"
+        f" new device. Where devices cannot find each other, run `gramscii-network join --address"
+        f" {(addresses() or ['<this address>'])[0]}:{port}`."
+    )
+    try:
+        paired = await asyncio.wait_for(invitation.done, pairing.WINDOW)
+        print("Device paired." if paired else "Pairing refused: no device was added.")
+    except TimeoutError:
+        print("The invitation expired: no device was added.")
+    finally:
+        await announcer.stop()
+        await runner.cleanup()
+
+
+async def join(address: str | None) -> None:
+    root = identity.home()
+    if (root / "identity.json").exists():
+        raise SystemExit(f"This device already belongs to a network ({root}).")
+    if address:
+        host, _, port = address.rpartition(":")
+    else:
+        print("Looking for an invitation on this network...")
+        found = await browse(pairing.SERVICE, 5)
+        if not found:
+            raise SystemExit(
+                "No invitation found: run `gramscii-network invite` on a device of the network, or pass"
+                " the address it prints with --address."
+            )
+        for number, (_, info) in enumerate(found, 1):
+            properties = {key.decode(): (value or b"").decode() for key, value in info.properties.items()}
+            print(f"  {number}. {properties.get('network_name', '?')} on {properties.get('name', '?')}")
+        choice = int(await asyncio.to_thread(input, "Which one? ")) - 1 if len(found) > 1 else 0
+        info = found[choice][1]
+        host, port = info.parsed_addresses(IPVersion.V4Only)[0], info.port
+    key, public = identity.device_key()
+    request = {"key": public, "name": hardware.detect(root / "models").name, "kind": "computer"}
+    bundle = await pairing.join(
+        host,
+        int(port),
+        request,
+        lambda digits: print(f"\nCode: {digits}\nCheck that the other device shows the same code and confirm there."),
+    )
+    me = identity.join(root, bundle, key)
+    manifest.receive(root, bundle["manifest"])
+    kind = "with a server" if me.role == "member" else "without a server"
+    print(f"This device is now in {me.network!r}, {kind}. Start it with `gramscii-network start`.")
+
+
+def devices(args) -> None:
+    root = identity.home()
+    me = identity.load(root)
+    held = manifest.load(root)
+    network = running(root)
+    online = {device["device"] for device in network["devices"]} if network else set()
+    revoked = len(held.entries) - len(held.admitted)
+    print(f"Network {me.network!r}: {len(held.admitted)} devices admitted, {revoked} revoked")
+    for entry in held.entries:
+        notes = ["this device" if entry.device == me.device else ""]
+        if entry.revoked is None:
+            notes.append("online" if entry.device in online else "")
+            when = f"admitted {_when(entry.admitted)}"
+        else:
+            when = f"revoked {_when(entry.revoked)}"
+        extra = "".join(f", {note}" for note in notes if note)
+        print(f"  {entry.name} [{entry.device}], {entry.kind}, {when}{extra}")
+
+
+async def revoke(named: str, yes: bool) -> None:
+    root = identity.home()
+    me = identity.load(root)
+    if not me.invites:
+        raise SystemExit("In a network with a server, devices are revoked on the server.")
+    matches = [entry for entry in manifest.load(root).admitted if named in (entry.device, entry.name)]
+    if not matches:
+        raise SystemExit(f"The manifest admits no device {named!r}: `gramscii-network devices` lists them.")
+    if len(matches) > 1:
+        ids = ", ".join(entry.device for entry in matches)
+        raise SystemExit(f"Several devices are called {named!r}: name one by its id ({ids}).")
+    target = matches[0]
+    if target.device == me.device:
+        raise SystemExit("A device cannot revoke itself: revoke it from another device of the network.")
+    if me.role == "server":
+        manifest.revoke(me, target.device)
+        print(f"{target.name} [{target.device}] is revoked: the server and its members refuse it from now on.")
+        return
+    print("Looking for the devices of the network...")
+    seen = {}
+    for _, info in await browse(SERVICE, 4):
+        properties = {key.decode(): (value or b"").decode() for key, value in info.properties.items()}
+        if properties.get("network") == me.network_id and properties.get("device") not in (me.device, target.device):
+            device = properties["device"]
+            seen[device] = Seen(device, tuple(info.parsed_addresses(IPVersion.V4Only)), info.port)
+    async with ClientSession() as session:
+        answered = await peers.answering(me, session, seen)
+        names = {entry.device: entry.name for entry in manifest.load(root).admitted}
+        left = [device for device in names if device not in answered and device not in (me.device, target.device)]
+        print(
+            f"Revoking {target.name} [{target.device}]. Without a server every device holds the network's key, so the"
+            " network gets a new one."
+        )
+        print("  It goes to: " + (", ".join(names[device] for device in answered) or "this device only"))
+        if left:
+            print("  Not reachable now, so revoked too, to pair again: " + ", ".join(names[device] for device in left))
+        if not yes:
+            answer = await asyncio.to_thread(input, "Go ahead? [y/N] ")
+            if answer.strip().lower() not in ("y", "yes"):
+                raise SystemExit("Nothing was revoked.")
+        took = await peers.rekey(me, session, {target.device}, answered, seen)
+    missed = [names[device] for device in answered if device not in took]
+    print(f"{target.name} is revoked and the network has a new key, taken by this device and {len(took)} other(s).")
+    if missed:
+        print("Did not take it, and must pair again: " + ", ".join(missed))
+
+
+def start(args) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    asyncio.run(agent.run(identity.home()))
+
+
+def status(args) -> None:
+    root = identity.home()
+    network = running(root)
+    if network is None:
+        machine, own, _ = here(root)
+        alone = plan([own], catalogue.load(root).models)
+        print("gramscii-network is not running on this device.")
+        print(
+            f"{machine.name}: {machine.accelerator}, {gb(machine.memory)} of memory, {gb(own.memory)} for"
+            f" models, {gb(own.disk)} of disk for their files."
+        )
+        if not alone.holds["this"] and not alone.homeless:
+            print("The catalogue is empty: choose models with `gramscii-network search` and `gramscii-network add`.")
+            return
+        print("On its own it would keep: " + (", ".join(alone.holds["this"]) or "nothing"))
+        if alone.homeless:
+            print("It has no room for: " + ", ".join(alone.homeless))
+        return
+    kind = {"mesh": "without a server", "server": "this device is its server", "member": "with a server"}
+    print(f"Network {network['network']!r}, {kind[network['role']]}")
+    for device in network["devices"]:
+        lending = "lends" if device["lending"] else "does not lend now"
+        print(
+            f"  {device['name']} [{device['device']}], version {device['version']}: {device['accelerator']},"
+            f" {gb(device['memory'])} for models, {lending}, ready: {', '.join(device['ready']) or 'nothing yet'}"
+        )
+    if network["unreachable"]:
+        print("  unreachable: " + ", ".join(network["unreachable"]))
+    print("Plan")
+    for entry in network["plan"]:
+        print(f"  {entry['name']} [{entry['device']}]: {', '.join(entry['models']) or 'nothing'}")
+    if network["homeless"]:
+        print("No device has room for: " + ", ".join(network["homeless"]))

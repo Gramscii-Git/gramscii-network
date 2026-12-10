@@ -10,7 +10,7 @@ import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 
-from gramscii_network import catalogue, hub, identity
+from gramscii_network import catalogue, hub, identity, manifest
 from gramscii_network.agent import Agent
 from gramscii_network.backend import Files, Servers
 from gramscii_network.hardware import GIB, Hardware
@@ -101,18 +101,22 @@ class Node:
         self.servers = Servers(self.files, 10 * GIB, str(binary), me.root / "logs")
         self.agent = Agent(me, self.settings, machine, self.files, self.servers)
 
+    @property
+    def port(self) -> int:
+        """The peer door's port."""
+        return self.settings.peer_port
+
     async def start(self):
         self.agent.session = ClientSession()
-        self.gateway = TestServer(self.agent.gateway_app(), host="127.0.0.1")
+        self.gateway = TestServer(self.agent.serving.app(), host="127.0.0.1")
         await self.gateway.start_server()
-        self.door = TestServer(self.agent.peer_app(), host="127.0.0.1", port=self.settings.peer_port)
-        await self.door.start_server(ssl=self.me.context(server=True))
+        await self.agent.door.open("127.0.0.1", self.port)
         return self
 
     async def close(self):
+        await self.agent.close()
         await self.servers.close()
         await self.gateway.close()
-        await self.door.close()
         await self.agent.session.close()
 
     async def ask(self, model: str):
@@ -123,7 +127,17 @@ class Node:
                 return response.status, response.headers.get("X-Gramscii-Network-Device"), await response.json()
 
 
-def paired(root, first: identity.Identity, server: dict | None) -> identity.Identity:
-    """A device joined to `first`'s network the way pairing joins it."""
+def created(root, network: str, server: bool = False) -> identity.Identity:
+    """A new network, its first device declared in the manifest, as `gramscii-network create` makes it."""
+    return manifest.create(root, network, server, "Mac")
+
+
+def paired(
+    root, first: identity.Identity, server: dict | None, name: str = "Mac", kind: str = "computer"
+) -> identity.Identity:
+    """A device joined to `first`'s network the way pairing joins it, declared in the manifest."""
     key, public = identity.device_key()
-    return identity.join(root, first.bundle(public, server), key)
+    bundle = manifest.welcome(first, {"key": public, "name": name, "kind": kind}, server)
+    me = identity.join(root, bundle, key)
+    manifest.receive(root, bundle["manifest"])
+    return me

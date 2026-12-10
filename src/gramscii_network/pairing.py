@@ -1,8 +1,9 @@
 """Pairing a new device, as Bluetooth does with numeric comparison: both screens show the same six digits and the
 owner of the device already in the network confirms they match. The two devices agree a key by X25519; the new
-device commits to its half, and to the public key it wants certified, before seeing the other's half, so a device
-in the middle can neither pick keys that make the digits match nor swap the key to certify. Only after the
-confirmation does the certificate travel, encrypted with the agreed key."""
+device commits to its half, and to its request (the public key it wants certified, its name and its kind), before
+seeing the other's half, so a device in the middle can neither pick keys that make the digits match nor change the
+request. Only after the confirmation does the certificate travel, encrypted with the agreed key by AES-GCM, which a
+phone's browser computes too."""
 
 import asyncio
 import base64
@@ -14,8 +15,10 @@ from collections.abc import Awaitable, Callable
 from aiohttp import ClientSession, ClientTimeout, web
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
-from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from .manifest import check_request
 
 WINDOW = 180  # seconds an invitation stays open
 SERVICE = "_gramscii-pair._tcp.local."
@@ -43,7 +46,7 @@ def _public(key: X25519PrivateKey) -> bytes:
 class Invitation:
     """One device may pair through an invitation; it closes after a pairing, a refusal or WINDOW seconds."""
 
-    def __init__(self, bundle: Callable[[str], dict], confirm: Callable[[str], Awaitable[bool]]):
+    def __init__(self, bundle: Callable[[dict], dict], confirm: Callable[[str, dict], Awaitable[bool]]):
         self.bundle = bundle
         self.confirm = confirm
         self.key = X25519PrivateKey.generate()
@@ -73,32 +76,35 @@ class Invitation:
         if self.commitment is None or self.done.done():
             return web.json_response({"error": "no pairing in progress"}, status=409)
         data = await request.json()
-        other, nonce, certify = _unb64(data["public"]), _unb64(data["nonce"]), data["certify"]
-        if hashlib.sha256(other + nonce + certify.encode()).digest() != self.commitment:
+        other, nonce, asked = _unb64(data["public"]), _unb64(data["nonce"]), data["request"]
+        if hashlib.sha256(other + nonce + asked.encode()).digest() != self.commitment:
             self._finish(False)
-            return web.json_response({"error": "the key does not match its commitment"}, status=403)
+            return web.json_response({"error": "the request does not match its commitment"}, status=403)
+        try:
+            wanted = json.loads(asked)
+            check_request(wanted)
+        except (ValueError, TypeError, AttributeError) as refusal:
+            self._finish(False)
+            return web.json_response({"error": f"the request is not valid: {refusal}"}, status=400)
         transcript = self.commitment + _public(self.key) + other
         key, digits = _agree(self.key, other, transcript)
-        if not await self.confirm(digits):
+        if not await self.confirm(digits, wanted):
             self._finish(False)
             return web.json_response({"error": "refused on the other device"}, status=403)
-        try:
-            bundle = self.bundle(certify)
-        except ValueError:
-            self._finish(False)
-            return web.json_response({"error": "the key to certify is not a public key"}, status=400)
+        bundle = self.bundle(wanted)
         sealed_nonce = os.urandom(12)
-        box = ChaCha20Poly1305(key).encrypt(sealed_nonce, json.dumps(bundle).encode(), transcript)
+        box = AESGCM(key).encrypt(sealed_nonce, json.dumps(bundle).encode(), transcript)
         self._finish(True)
         return web.json_response({"nonce": _b64(sealed_nonce), "box": _b64(box)})
 
 
-async def join(address: str, port: int, certify: str, show: Callable[[str], None]) -> dict:
-    """Pairs with the invitation at address:port, asking a certificate for the PEM public key `certify`; `show`
-    displays the digits to compare. Returns the bundle."""
+async def join(address: str, port: int, request: dict, show: Callable[[str], None]) -> dict:
+    """Pairs with the invitation at address:port with `request`: the PEM public key to certify ("key"), this
+    device's name and its kind. `show` displays the digits to compare. Returns the bundle."""
     key = X25519PrivateKey.generate()
     nonce = os.urandom(32)
-    commitment = hashlib.sha256(_public(key) + nonce + certify.encode()).digest()
+    asked = json.dumps(request, sort_keys=True)
+    commitment = hashlib.sha256(_public(key) + nonce + asked.encode()).digest()
     base = f"http://{address}:{port}"
     async with ClientSession(timeout=ClientTimeout(total=WINDOW + 30)) as session:
         async with session.post(f"{base}/commit", json={"commitment": _b64(commitment)}) as response:
@@ -109,10 +115,10 @@ async def join(address: str, port: int, certify: str, show: Callable[[str], None
         transcript = commitment + other + _public(key)
         sealing, digits = _agree(key, other, transcript)
         show(digits)
-        reveal = {"public": _b64(_public(key)), "nonce": _b64(nonce), "certify": certify}
+        reveal = {"public": _b64(_public(key)), "nonce": _b64(nonce), "request": asked}
         async with session.post(f"{base}/reveal", json=reveal) as response:
             answer = await response.json()
             if response.status != 200:
                 raise SystemExit(f"Pairing refused: {answer['error']}")
-    opened = ChaCha20Poly1305(sealing).decrypt(_unb64(answer["nonce"]), _unb64(answer["box"]), transcript)
+    opened = AESGCM(sealing).decrypt(_unb64(answer["nonce"]), _unb64(answer["box"]), transcript)
     return json.loads(opened)

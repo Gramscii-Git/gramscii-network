@@ -27,24 +27,24 @@
   <line class="life" x1="150" y1="80" x2="150" y2="440"/>
   <line class="life" x1="670" y1="80" x2="670" y2="440"/>
 
-  <text class="label" x="410" y="106">1. a commitment: the hash of its exchange key,</text>
-  <text class="label" x="410" y="124">a nonce and the public key it wants certified</text>
+  <text class="label" x="410" y="106">1. a commitment: the hash of its exchange key, a nonce</text>
+  <text class="label" x="410" y="124">and its request: the key to certify, its name and kind</text>
   <line class="line" x1="150" y1="136" x2="668" y2="136" marker-end="url(#head)"/>
 
   <text class="label" x="410" y="184">2. its exchange key (X25519)</text>
   <line class="line" x1="670" y1="196" x2="152" y2="196" marker-end="url(#head)"/>
 
-  <text class="label" x="410" y="226">3. its exchange key, the nonce and</text>
-  <text class="label" x="410" y="244">the public key it wants certified</text>
+  <text class="label" x="410" y="226">3. its exchange key, the nonce</text>
+  <text class="label" x="410" y="244">and its request</text>
   <line class="line" x1="150" y1="256" x2="668" y2="256" marker-end="url(#head)"/>
 
   <rect class="note" x="110" y="276" width="600" height="36" rx="6"/>
   <text class="label" x="410" y="299">both derive the same secret and show the same six digits</text>
 
   <path class="line" d="M670,334 H720 V364 H672" marker-end="url(#head)"/>
-  <text class="label end" x="650" y="354">4. its owner confirms that the digits match</text>
+  <text class="label end" x="650" y="354">4. its owner sees the name, confirms the digits</text>
 
-  <text class="label" x="410" y="390">5. a certificate for the new device, encrypted with the secret</text>
-  <text class="label" x="410" y="408">(without a server, the network's key too)</text>
+  <text class="label" x="410" y="390">5. its certificate and the manifest that declares it, encrypted</text>
+  <text class="label" x="410" y="408">with the secret (without a server, the network's key too)</text>
   <line class="line" x1="670" y1="420" x2="152" y2="420" marker-end="url(#head)"/>
 </svg>
