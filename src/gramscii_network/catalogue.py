@@ -55,6 +55,7 @@ class Model:
     sha256: str
     bytes: int
     context: int
+    cache: int  # bytes the cache of the context takes per token, from the file's header (gguf.py)
     flags: tuple[str, ...]
     changed: str  # when this entry was added or removed, UTC; earlier entries come first when memory is short
     removed: bool = False
@@ -65,8 +66,9 @@ class Model:
 
     @property
     def memory(self) -> int:
-        """Memory the model needs while loaded: its weights, the cache of its context and llama.cpp's buffers."""
-        return self.bytes * 6 // 5 + 512 * MIB
+        """Memory the model needs while loaded: its weights with a tenth more, the cache of its whole context, which
+        llama-server allocates when it starts, and llama.cpp's buffers."""
+        return self.bytes * 11 // 10 + self.context * self.cache + 512 * MIB
 
     def __post_init__(self) -> None:
         if not NAME.fullmatch(self.name):
@@ -78,8 +80,11 @@ class Model:
             raise ValueError(f"{self.url!r} is not a GGUF file pinned to a revision of {HUB}")
         if not SHA256.fullmatch(self.sha256):
             raise ValueError(f"{self.sha256!r} is not a sha256 digest")
-        if not (0 < self.bytes <= 1024 * GIB and 0 < self.context <= 1 << 20):
-            raise ValueError(f"{self.name}: {self.bytes} bytes and {self.context} tokens of context are out of range")
+        if not (0 < self.bytes <= 1024 * GIB and 0 < self.context <= 1 << 20 and 0 <= self.cache <= 16 * MIB):
+            raise ValueError(
+                f"{self.name}: {self.bytes} bytes, {self.context} tokens of context and {self.cache} bytes of cache"
+                " per token are out of range"
+            )
         _check_arguments(self.flags)
         changed = datetime.datetime.strptime(self.changed, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=datetime.UTC)
         if changed > datetime.datetime.now(datetime.UTC) + SKEW:
@@ -107,6 +112,7 @@ def _model(entry: dict) -> Model:
         entry["sha256"],
         int(entry["bytes"]),
         int(entry["context"]),
+        int(entry["cache"]),
         tuple(entry["flags"]),
         entry["changed"],
         bool(entry.get("removed", False)),
@@ -129,8 +135,8 @@ class Catalogue:
     def get(self, name: str) -> Model | None:
         return next((model for model in self.models if model.name == name), None)
 
-    def by_file(self, file: str) -> Model | None:
-        return next((model for model in self.models if model.file == file), None)
+    def by_sha256(self, sha256: str) -> Model | None:
+        return next((model for model in self.models if model.sha256 == sha256), None)
 
     def export(self) -> list[dict]:
         return [asdict(model) for model in self.entries]

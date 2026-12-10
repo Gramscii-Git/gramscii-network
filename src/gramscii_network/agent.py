@@ -41,7 +41,7 @@ def source(me: identity.Identity, model: catalogue.Model, client_ssl) -> tuple[s
         return model.url, {}
     server = me.server
     return (
-        f"https://{server['addresses'][0]}:{server['port']}/files/{model.file}",
+        f"https://{server['addresses'][0]}:{server['port']}/files/{model.sha256}",
         {"ssl": client_ssl, "server_hostname": identity.hostname(server["device"])},
     )
 
@@ -110,6 +110,7 @@ class Agent:
             hardware.disk_budget(hardware.disk_free(self.files.root), self.files.held(self.catalogue.models)),
             self.settings.lend != "never",
             frozenset(self.ready()),
+            self.settings.download,
         )
 
     def state(self) -> dict:
@@ -119,6 +120,7 @@ class Agent:
             "name": self.machine.name,
             "kind": "computer",
             "version": __version__,
+            "protocol": peers.PROTOCOL,
             "network": self.me.network_id,
             "catalogue": self.catalogue.digest,
             "manifest": self.manifest.digest,
@@ -127,6 +129,7 @@ class Agent:
             "disk": own.disk,
             "lends": own.lends,
             "ready": self.ready(),
+            "downloads": own.downloads,
             "lending": self.lending(),
             "active": self.servers.active,
         }
@@ -250,6 +253,7 @@ class Agent:
                         state["disk"],
                         state["lends"],
                         frozenset(state["ready"]),
+                        state["downloads"],
                     )
                 )
         self._take(plan(devices, self.catalogue.models))
@@ -261,7 +265,11 @@ class Agent:
 
     async def _mesh_round(self) -> None:
         known = list(self.peers.values())
-        states = await asyncio.gather(*(self._call(peer.seen, "GET", "/state") for peer in known))
+        answers = await asyncio.gather(*(self._call(peer.seen, "GET", "/state") for peer in known))
+        states = [
+            peers.believed(peer.seen.device, answer) if answer else None
+            for peer, answer in zip(known, answers, strict=True)
+        ]
         for peer, state in zip(known, states, strict=True):
             if state is None:
                 peer.misses += 1
@@ -334,17 +342,21 @@ class Agent:
                 if peer.misses >= MISSES:
                     peer.state = None
             return
-        self._keep(catalogue.imported(view["catalogue"]))
-        self._take_manifest(view["manifest"])
+        try:
+            listed = [(peers.believed(server["device"], entry["state"]), entry) for entry in view["devices"]]
+            holds = {device: tuple(models) for device, models in view["plan"].items()}
+            homeless = tuple(view["homeless"])
+            self._keep(catalogue.imported(view["catalogue"]))
+            self._take_manifest(view["manifest"])
+        except (KeyError, TypeError, AttributeError) as wrong:
+            log.warning("the server's view is not read: %r is missing or of another shape", wrong)
+            return
         self.peers = {
-            entry["state"]["device"]: Peer(
-                Seen(entry["state"]["device"], tuple(entry["addresses"]), entry["port"]), entry["state"]
-            )
-            for entry in view["devices"]
-            if entry["state"]["device"] != self.me.device and self._admitted(entry["state"]["device"])
+            state["device"]: Peer(Seen(state["device"], tuple(entry["addresses"]), entry["port"]), state)
+            for state, entry in listed
+            if state and state["device"] != self.me.device and self._admitted(state["device"])
         }
-        holds = {device: tuple(models) for device, models in view["plan"].items()}
-        self._take(Plan(holds, tuple(view["homeless"])))
+        self._take(Plan(holds, homeless))
 
     async def watch(self) -> None:
         psutil.cpu_percent(interval=None)

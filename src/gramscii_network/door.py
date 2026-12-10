@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from aiohttp import web
 
-from . import identity, manifest
+from . import identity, manifest, peers
 from .discovery import Seen
 from .peers import Peer
 from .serving import error
@@ -76,8 +76,14 @@ class Door:
 
     async def register(self, request: web.Request) -> web.Response:
         agent = self.agent
-        data = await request.json()
-        state = data["state"]
+        try:
+            data = await request.json()
+            state, port = peers.checked(data["state"]), data["port"]
+            if not isinstance(port, int):
+                raise ValueError(f"its port is {port!r}")
+        except (KeyError, TypeError, ValueError) as wrong:
+            log.warning("a registration from %s is refused: %s", request.remote, wrong)
+            return error(400, f"this registration is refused: {wrong}", "invalid_request_error")
         device = state["device"]
         if state["network"] != agent.me.network_id or device == agent.me.device:
             return error(400, "this registration is not for this network's server", "invalid_request_error")
@@ -88,14 +94,14 @@ class Door:
             return error(403, "a device registers only as the device its certificate names", "forbidden")
         if device not in agent.peers:
             log.info("device %s registered from %s", state["name"], request.remote)
-        agent.peers[device] = Peer(Seen(device, (request.remote,), int(data["port"])), state)
+        agent.peers[device] = Peer(Seen(device, (request.remote,), port), state)
         agent.replan()
         return web.json_response(agent.view())
 
     async def file(self, request: web.Request) -> web.StreamResponse:
         """A model file, for a member that downloads it from the server."""
         agent = self.agent
-        model = agent.catalogue.by_file(request.match_info["file"])
+        model = agent.catalogue.by_sha256(request.match_info["sha256"])
         if model is None:
             return error(404, "the catalogue has no such file", "not_found")
         if agent.files.ready(model):
@@ -115,7 +121,7 @@ class Door:
             app.router.add_post("/rekey", self.rekey)
         if role == "server":
             app.router.add_post("/register", self.register)
-            app.router.add_get("/files/{file}", self.file)
+            app.router.add_get("/files/{sha256:[0-9a-f]{64}}", self.file)
         return app
 
     async def open(self, host: str, port: int) -> None:

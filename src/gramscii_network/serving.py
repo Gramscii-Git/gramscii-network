@@ -1,16 +1,18 @@
 """How this device answers a request for a model: from itself when it holds the model and has the memory for it,
 otherwise, through the gateway, from a free device that holds it. A device that refuses before answering, because it
-is busy or no longer holds the model, passes the request to the next one. The gateway listens on 127.0.0.1 only, for
-the apps of this device; the requests of other devices arrive through the peer door, which hands them to `lend`."""
+is busy, cannot load the model or no longer holds it, passes the request to the next one. The gateway listens on
+127.0.0.1 only, for the apps of this device, and answers no page of a browser but this device's own; the requests of
+other devices arrive through the peer door, which hands them to `lend`."""
 
 import json
 import logging
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from aiohttp import ClientConnectorError, ClientTimeout, web
 
 from . import catalogue, identity
-from .backend import Busy
+from .backend import Busy, Failed
 from .peers import Peer
 from .placement import RANK
 
@@ -25,7 +27,8 @@ def error(status: int, message: str, kind: str) -> web.Response:
     return web.json_response({"error": {"message": message, "type": kind}}, status=status)
 
 
-DECLINED = ("busy", "model_not_found")  # the refusals of `lend`, given before any work on the request
+LOCAL = frozenset({"127.0.0.1", "localhost"})  # the host names under which this device's apps reach the gateway
+DECLINED = ("busy", "failed", "model_not_found")  # the refusals of `lend`, given before any work on the request
 
 
 class Declined(Exception):
@@ -42,6 +45,20 @@ def _refusal(body: bytes) -> str | None:
 class Serving:
     def __init__(self, agent: "Agent"):
         self.agent = agent
+        self.foreign: set[str] = set()  # pages already reported as refused by the gateway
+
+    @web.middleware
+    async def local(self, request: web.Request, handler) -> web.StreamResponse:
+        """The gateway answers only this device: a page of a site, which a browser names in Origin, and a host name
+        made to point here (DNS rebinding), which it names in Host, are refused."""
+        origin = request.headers.get("Origin")
+        if request.url.host not in LOCAL or (origin is not None and urlsplit(origin).hostname not in LOCAL):
+            page = f"{origin or 'no origin'} as {request.host}"
+            if page not in self.foreign:
+                self.foreign.add(page)
+                log.warning("the gateway refused a page of %s: it answers only this device's apps", page)
+            return error(403, "the gateway answers only this device's apps", "forbidden")
+        return await handler(request)
 
     async def _relay(
         self, request: web.Request, url: str, body: bytes, answered_by: str, declinable: bool = False, **options
@@ -73,7 +90,8 @@ class Serving:
             return response
 
     async def _serve_here(self, request: web.Request, model: catalogue.Model, body: bytes) -> web.StreamResponse:
-        """The answer of this device's own llama-server; raises Busy when it has no memory for the model now."""
+        """The answer of this device's own llama-server; raises Busy when it has no memory for the model now, Failed
+        when llama-server could not load it."""
         agent = self.agent
         url = await agent.servers.acquire(model)
         try:
@@ -106,6 +124,8 @@ class Serving:
                 return await self._serve_here(request, model, body)
             except Busy:
                 log.info("no free memory here for %s now: asking the network", model.name)
+            except Failed as failure:
+                log.warning("%s: asking the network", failure)
         for peer in self._lenders(model):
             for address in peer.seen.addresses:
                 try:
@@ -139,6 +159,9 @@ class Serving:
             return await self._serve_here(request, model, body)
         except Busy:
             return error(503, f"{agent.machine.name} has no free memory for {model.name} now", "busy")
+        except Failed as failure:
+            log.warning("%s: the device that asked tries the next one", failure)
+            return error(503, f"{agent.machine.name} could not load {model.name}", "failed")
 
     async def models(self, request: web.Request) -> web.Response:
         agent = self.agent
@@ -183,7 +206,7 @@ class Serving:
 
     def app(self) -> web.Application:
         """The gateway."""
-        app = web.Application(client_max_size=64 << 20)
+        app = web.Application(client_max_size=64 << 20, middlewares=[self.local])
         app.router.add_get("/v1/models", self.models)
         app.router.add_post("/v1/{tail:.+}", self.gateway)
         app.router.add_get("/network", self.network)

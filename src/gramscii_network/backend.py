@@ -23,19 +23,24 @@ class Busy(Exception):
     """The models already serving requests leave no memory for this one."""
 
 
+class Failed(Exception):
+    """llama-server could not load the model."""
+
+
 class Downloading(Exception):
     """Another process on this device is downloading the same file."""
 
 
 class Files:
-    """Model files, each checked against its sha256 once and then marked as verified."""
+    """Model files, each named by its sha256, so two models share a file only when they are the same weights, and
+    checked against it once, then marked as verified."""
 
     def __init__(self, root: Path):
         self.root = root
         root.mkdir(parents=True, exist_ok=True)
 
     def path(self, model: Model) -> Path:
-        return self.root / model.file
+        return self.root / f"{model.sha256}.gguf"
 
     def ready(self, model: Model) -> bool:
         path = self.path(model)
@@ -49,12 +54,12 @@ class Files:
 
     def partial(self, model: Model) -> Path:
         """Where the file is written while it downloads."""
-        return self.path(model).with_name(model.file + ".part")
+        return self.root / f"{model.sha256}.gguf.part"
 
     def held(self, models: tuple[Model, ...]) -> int:
         """Bytes the catalogue's files take on this device, the downloaded part of an unfinished one included."""
         total = 0
-        for model in models:
+        for model in {model.sha256: model for model in models}.values():
             if self.ready(model):
                 total += model.bytes
             elif self.partial(model).exists():
@@ -234,7 +239,7 @@ class Servers:
             while time.monotonic() < deadline:
                 if server.process.returncode is not None:
                     log = self.logs / f"{server.model.name}.log"
-                    raise RuntimeError(f"llama-server stopped while loading {server.model.name}: see {log}")
+                    raise Failed(f"llama-server stopped while loading {server.model.name}: see {log}")
                 try:
                     async with session.get(f"{server.url}/health") as response:
                         if response.status == 200:
@@ -242,7 +247,7 @@ class Servers:
                 except ClientError:
                     pass
                 await asyncio.sleep(0.5)
-        raise RuntimeError(f"{server.model.name} did not load within {START} seconds")
+        raise Failed(f"{server.model.name} did not load within {START} seconds")
 
     async def _stop(self, server: Running) -> None:
         self.running.pop(server.model.name, None)

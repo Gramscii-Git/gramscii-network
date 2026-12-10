@@ -1,14 +1,42 @@
 import pytest
 from aiohttp import ClientSession
-from conftest import REVISION, tiny_model
+from conftest import REVISION, WEIGHTS, tiny_model
 
 from gramscii_network import catalogue, hub
+from gramscii_network.backend import Files
 
 
 async def test_a_model_is_pinned_to_the_revision_and_the_file_s_sha256(fake_hub):
     model = await tiny_model("tiny", "tiny-Q4_K_M.gguf")
     assert model.url.endswith(f"/example/tiny-GGUF/resolve/{REVISION}/tiny-Q4_K_M.gguf")
-    assert len(model.sha256) == 64 and model.bytes == len(b"tiny weights " * 300)
+    assert len(model.sha256) == 64 and model.bytes == len(WEIGHTS["tiny-Q4_K_M.gguf"])
+    assert fake_hub == []  # the header was read, the file not downloaded
+
+
+async def test_the_memory_a_model_takes_grows_with_its_context(fake_hub):
+    async with ClientSession() as session:
+        short = await hub.resolve(session, "example/tiny-GGUF", "tiny-Q4_K_M.gguf", "short", 4096, ())
+        long = await hub.resolve(session, "example/tiny-GGUF", "tiny-Q4_K_M.gguf", "long", 65536, ())
+    # Two layers of two key-value heads, 16 wide: a key and a value of 16 bits each, for every token.
+    assert short.cache == long.cache == 2 * 2 * (16 + 16) * 2
+    assert long.memory - short.memory == (65536 - 4096) * short.cache
+
+
+async def test_a_header_longer_than_the_first_bytes_read_is_read_whole(fake_hub, monkeypatch):
+    monkeypatch.setattr(hub, "HEADER", 64)  # shorter than the header: the read goes on, four times longer each time
+    model = await tiny_model("tiny", "tiny-Q4_K_M.gguf")
+    assert model.cache == 256
+
+
+def test_two_models_whose_files_have_the_same_name_keep_apart(tmp_path):
+    first = catalogue.imported([_entry(name="first", sha256="b" * 64)]).models[0]
+    url = f"{catalogue.HUB}/someone/else-GGUF/resolve/{'c' * 40}/tiny-Q4_K_M.gguf"
+    second = catalogue.imported([_entry(name="second", url=url, sha256="d" * 64)]).models[0]
+    assert first.file == second.file
+    files = Files(tmp_path)
+    assert files.path(first) != files.path(second) and files.partial(first) != files.partial(second)
+    both = catalogue.Catalogue((first, second))
+    assert both.by_sha256("b" * 64) == first and both.by_sha256("d" * 64) == second
 
 
 async def test_a_repository_with_several_files_asks_which_one(fake_hub):
@@ -43,6 +71,7 @@ def _entry(**changes) -> dict:
         "sha256": "b" * 64,
         "bytes": 3900,
         "context": 2048,
+        "cache": 256,
         "flags": [],
         "changed": catalogue.now(),
         "removed": False,

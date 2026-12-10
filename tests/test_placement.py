@@ -2,7 +2,7 @@ import random
 
 from gramscii_network.catalogue import HUB, Model
 from gramscii_network.hardware import GIB, Hardware, disk_budget, memory_budget
-from gramscii_network.placement import Device, plan
+from gramscii_network.placement import Device, Plan, plan
 
 
 def _models(*sizes_gb: float) -> tuple[Model, ...]:
@@ -14,6 +14,7 @@ def _models(*sizes_gb: float) -> tuple[Model, ...]:
             "0" * 64,
             int(size * GIB),
             4096,
+            0,
             (),
             f"2026-12-10T00:00:{index:02d}.000000Z",
         )
@@ -90,3 +91,11 @@ def test_a_model_stays_with_a_device_that_already_has_its_file():
     assert plan([roomy, tight], models).holds == {"roomy": ("m1",), "tight": ("m0",)}  # the least room that fits
     holder = Device("roomy", "metal", 12 * GIB, 100 * GIB, ready=frozenset({"m0"}))
     assert plan([holder, tight], models).holds == {"roomy": ("m0",), "tight": ("m1",)}  # no file travels
+
+
+def test_a_device_that_does_not_download_holds_only_the_files_it_has():
+    models = _models(1, 1)
+    keeper = Device("keeper", "metal", 64 * GIB, 100 * GIB, ready=frozenset({"m1"}), downloads=False)
+    assert plan([keeper], models) == Plan({"keeper": ("m1",)}, ("m0",))
+    other = Device("other", "cpu", 8 * GIB, 100 * GIB)
+    assert plan([keeper, other], models).holds == {"keeper": ("m1",), "other": ("m0", "m1")}

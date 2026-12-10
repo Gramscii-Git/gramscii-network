@@ -36,7 +36,7 @@ async def test_a_device_without_the_model_gets_the_answer_from_the_one_that_hold
     await a.agent._mesh_round()
     status, device, body = await a.ask("tiny")
     assert (status, device) == (200, "Mac B")
-    assert body == {"weights": tiny.file, "path": "/v1/embeddings", "input": "ciao"}
+    assert body == {"weights": f"{tiny.sha256}.gguf", "path": "/v1/embeddings", "input": "ciao"}
     assert list(b.servers.running) == ["tiny"] and b.servers.active == 0
 
 
@@ -292,3 +292,57 @@ async def test_revoking_a_device_without_a_server_hands_a_new_key_to_the_devices
     finally:
         for node in nodes:
             await node.close()
+
+
+async def test_a_model_that_does_not_load_here_or_on_a_lender_is_asked_of_the_next_device(tmp_path, fake_hub):
+    tiny = await tiny_model("tiny", "tiny-Q4_K_M.gguf")
+    first = created(tmp_path / "a", "home")
+    others = [paired(tmp_path / name, first, None) for name in ("b", "c")]
+    for me in (first, *others):
+        catalogue.save(me.root, catalogue.Catalogue(()).put(tiny))
+    a = await Node(first, "Mac A").start()
+    lenders = [await Node(me, f"Mac {name}").start() for me, name in zip(others, "BC", strict=True)]
+    try:
+        await a.agent.download(tiny)
+        for node in lenders:
+            a.agent.seen(node.me.device, Seen(node.me.device, ("127.0.0.1",), node.port))
+            await node.agent.download(tiny)
+        await a.agent._mesh_round()
+        asked_first = a.agent.serving._lenders(tiny)[0].seen.device
+        failing = next(node for node in lenders if node.me.device == asked_first)
+        answering = next(node for node in lenders if node is not failing)
+        for node in (a, failing):
+            node.servers.binary = "/usr/bin/false"  # its llama-server stops while it loads the model
+        assert (await a.ask("tiny"))[:2] == (200, answering.agent.machine.name)
+    finally:
+        for node in (a, *lenders):
+            await node.close()
+
+
+async def test_a_device_whose_state_is_malformed_or_of_another_protocol_is_not_believed(mesh, monkeypatch, caplog):
+    a, b, _ = mesh
+    await a.agent._mesh_round()
+    assert a.agent.peers[b.me.device].state
+    whole = b.agent.state
+    monkeypatch.setattr(agent, "MISSES", 1)
+    wrongs = [{"protocol": 0}, {"accelerator": "tpu"}, {"memory": "a lot"}, {"ready": [1]}, {"downloads": None}]
+    for wrong in wrongs:
+        monkeypatch.setattr(b.agent, "state", lambda wrong=wrong: {**whole(), **wrong})
+        await a.agent._mesh_round()  # neither the round nor the plan it makes stops this device
+        assert a.agent.peers[b.me.device].state is None
+    monkeypatch.setattr(b.agent, "state", lambda: {key: value for key, value in whole().items() if key != "disk"})
+    await a.agent._mesh_round()
+    assert a.agent.peers[b.me.device].state is None
+    assert "speaks protocol 0" in caplog.text and "its disk is None" in caplog.text
+
+
+async def test_the_gateway_answers_no_page_of_another_site(mesh):
+    a, _, _ = mesh
+    url = f"http://127.0.0.1:{a.gateway.port}/v1/models"
+    async with ClientSession() as session:
+        for headers in ({}, {"Origin": "http://localhost:3000"}):  # an app of this device, a page it serves itself
+            async with session.get(url, headers=headers) as response:
+                assert response.status == 200
+        for headers in ({"Origin": "https://somewhere.example"}, {"Origin": "null"}, {"Host": "rebound.example"}):
+            async with session.get(url, headers=headers) as response:
+                assert response.status == 403

@@ -17,6 +17,7 @@ class Device:
     disk: int  # disk budget for model files, bytes
     lends: bool = True  # false when the owner never lends: the device keeps copies for itself only
     ready: frozenset[str] = frozenset()  # the models whose files are already here
+    downloads: bool = True  # false when the owner turned downloads off: the device holds only the files it has
 
 
 @dataclass(frozen=True)
@@ -29,11 +30,14 @@ def plan(devices: list[Device], models: tuple[Model, ...]) -> Plan:
     """First every model, earliest in the catalogue first, gets one home: a lending device that already has its file,
     so no file travels again, and among those or else among all, the one with the least room that still fits it, so
     the large rooms stay free for the large models. Then every device fills what room is left with copies of the
-    smallest models, which keeps frequent small work on the device that asks for it."""
+    smallest models, which keeps frequent small work on the device that asks for it. A device that does not download
+    takes only the models whose files it already has."""
     free = {device.id: [device.memory, device.disk] for device in devices}
     holds: dict[str, set[str]] = {device.id: set() for device in devices}
 
     def fits(device: Device, model: Model) -> bool:
+        if not device.downloads and model.name not in device.ready:
+            return False
         return free[device.id][0] >= model.memory and free[device.id][1] >= model.bytes
 
     def put(device: Device, model: Model) -> None:

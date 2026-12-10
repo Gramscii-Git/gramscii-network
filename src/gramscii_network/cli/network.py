@@ -293,4 +293,4 @@ def status(args) -> None:
     for entry in network["plan"]:
         print(f"  {entry['name']} [{entry['device']}]: {', '.join(entry['models']) or 'nothing'}")
     if network["homeless"]:
-        print("No device has room for: " + ", ".join(network["homeless"]))
+        print("No device can take, for lack of room or with downloads off: " + ", ".join(network["homeless"]))

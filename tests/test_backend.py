@@ -13,7 +13,7 @@ from gramscii_network.catalogue import MIB
 def model(name: str) -> catalogue.Model:
     moment = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     url = f"{catalogue.HUB}/example/{name}-GGUF/resolve/{'0' * 40}/{name}-Q4_K_M.gguf"
-    return catalogue.Model(name, url, "0" * 64, 100 * MIB, 2048, (), moment)
+    return catalogue.Model(name, url, "0" * 64, 100 * MIB, 2048, 0, (), moment)
 
 
 def servers(tmp_path, budget: int) -> Servers:

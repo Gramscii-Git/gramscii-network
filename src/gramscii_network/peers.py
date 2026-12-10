@@ -1,7 +1,9 @@
-"""The other devices of the network as this device reaches them: one request over TLS, which devices answer now, and
-the new network key handed to the devices that stay when one is revoked in a network without a server."""
+"""The other devices of the network as this device reaches them: one request over TLS, the state each gives of itself,
+checked before the plan or the gateway reads it, which devices answer now, and the new network key handed to the
+devices that stay when one is revoked in a network without a server."""
 
 import asyncio
+import logging
 import time
 from dataclasses import dataclass, field
 
@@ -9,6 +11,63 @@ from aiohttp import ClientError, ClientSession, ClientTimeout
 
 from . import identity, manifest
 from .discovery import Seen
+from .placement import RANK
+
+log = logging.getLogger("gramscii-network")
+
+# The shape of what devices tell each other. A device of another protocol is neither believed nor counted on: the
+# older one is to be updated.
+PROTOCOL = 1
+FIELDS = {
+    "device": str,
+    "name": str,
+    "kind": str,
+    "version": str,
+    "network": str,
+    "catalogue": str,
+    "manifest": str,
+    "accelerator": str,
+    "memory": int,
+    "disk": int,
+    "lends": bool,
+    "ready": list,
+    "downloads": bool,
+    "lending": bool,
+    "active": int,
+}
+_reported: set[str] = set()  # refusals already logged, so a device that keeps refusing is reported once
+
+
+def checked(state) -> dict:
+    """A state another device gave of itself, whole and of this protocol; raises ValueError naming what is wrong."""
+    if not isinstance(state, dict):
+        raise ValueError("a state is an object")
+    if state.get("protocol") != PROTOCOL:
+        raise ValueError(
+            f"it speaks protocol {state.get('protocol')} (gramscii-network {state.get('version')}) and this device"
+            f" {PROTOCOL}: update the older one"
+        )
+    for key, kind in FIELDS.items():
+        value = state.get(key)
+        if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
+            raise ValueError(f"its {key} is {value!r}")
+    if state["accelerator"] not in RANK or min(state["memory"], state["disk"], state["active"]) < 0:
+        raise ValueError(f"its accelerator, memory, disk or work is not one this device knows: {state!r}")
+    if not all(isinstance(name, str) for name in state["ready"]):
+        raise ValueError("its ready models are not names")
+    return state
+
+
+def believed(device: str, state) -> dict | None:
+    """The state `device` gave, when it is checked; None otherwise, the reason logged once."""
+    try:
+        return checked(state)
+    except ValueError as wrong:
+        report = f"device {device} is not believed: {wrong}"
+        if report not in _reported:
+            _reported.add(report)
+            log.warning(report)
+        return None
 
 
 @dataclass
@@ -35,6 +94,15 @@ async def call(session: ClientSession, client_ssl, seen: Seen, method: str, path
             ) as response:
                 if response.status == 200:
                     return await response.json()
+                try:
+                    said = (await response.json())["error"]["message"]
+                except (ClientError, ValueError, KeyError, TypeError):
+                    said = response.reason
+                report = f"device {seen.device} refused {method} {path}: {said}"
+                if report not in _reported:
+                    _reported.add(report)
+                    log.warning(report)
+                return None
         except (ClientError, TimeoutError, OSError):
             continue
     return None

@@ -65,7 +65,7 @@ async def test_requests_go_from_member_to_member(office):
     await b.agent.download(tiny)
     await _round(server, [a, b])
     status, device, body = await a.ask("tiny")
-    assert (status, device) == (200, "Mac B") and body["weights"] == tiny.file
+    assert (status, device) == (200, "Mac B") and body["weights"] == f"{tiny.sha256}.gguf"
 
 
 async def test_a_member_that_stops_registering_keeps_its_place_for_a_while_then_leaves_the_plan(office, monkeypatch):
@@ -119,3 +119,33 @@ async def test_a_revoked_member_is_refused_by_the_server_and_by_the_other_member
         await peers.call(b.agent.session, b.agent.client_ssl, at_server, "POST", "/register", json=registration) is None
     )
     assert await peers.call(b.agent.session, b.agent.client_ssl, at_a, "GET", "/state") is None
+
+
+async def test_a_member_whose_state_is_malformed_is_refused_and_the_server_goes_on(office, monkeypatch):
+    server, (a, b), _ = office
+    await _round(server, [a, b])
+    whole = b.agent.state
+    monkeypatch.setattr(b.agent, "state", lambda: {**whole(), "accelerator": "tpu"})
+    await b.agent._member_round()
+    server.agent._server_round()  # the plan is made again: the refused state is not in it
+    assert server.agent.peers[b.me.device].state["accelerator"] == whole()["accelerator"]
+
+
+async def test_a_member_believes_no_device_of_another_protocol_in_the_server_s_view(office, monkeypatch):
+    server, (a, b), _ = office
+    await _round(server, [a, b])
+    whole = server.agent.view
+
+    def mixed() -> dict:
+        """The view, with Mac B as a device of another protocol would give itself."""
+        view = whole()
+        devices = [
+            {**entry, "state": {**entry["state"], "protocol": 0}} if entry["state"]["device"] == b.me.device else entry
+            for entry in view["devices"]
+        ]
+        return {**view, "devices": devices}
+
+    assert b.me.device in a.agent.peers
+    monkeypatch.setattr(server.agent, "view", mixed)
+    await a.agent._member_round()
+    assert set(a.agent.peers) == {server.me.device}

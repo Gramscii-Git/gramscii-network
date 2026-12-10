@@ -3,6 +3,7 @@ devices built from the real agent on loopback."""
 
 import hashlib
 import socket
+import struct
 import sys
 import textwrap
 
@@ -16,7 +17,43 @@ from gramscii_network.backend import Files, Servers
 from gramscii_network.hardware import GIB, Hardware
 
 REVISION = "0123456789abcdef0123456789abcdef01234567"
-WEIGHTS = {"tiny-Q4_K_M.gguf": b"tiny weights " * 300, "small-Q8_0.gguf": b"small weights " * 900}
+
+
+def gguf_file(pairs: dict, weights: bytes) -> bytes:
+    """A GGUF file of version 3: a header of `pairs` (integers, strings and lists of either), then `weights`."""
+
+    def string(text: str) -> bytes:
+        return struct.pack("<Q", len(text.encode())) + text.encode()
+
+    def value(item) -> bytes:
+        if isinstance(item, str):
+            return struct.pack("<I", 8) + string(item)
+        if isinstance(item, list):
+            kind = 8 if isinstance(item[0], str) else 4
+            items = [string(x) if kind == 8 else struct.pack("<I", x) for x in item]
+            return struct.pack("<IIQ", 9, kind, len(item)) + b"".join(items)
+        return struct.pack("<II", 4, item)
+
+    header = b"GGUF" + struct.pack("<IQQ", 3, 0, len(pairs))
+    return header + b"".join(string(key) + value(item) for key, item in pairs.items()) + weights
+
+
+def tiny_header(layers: int) -> dict:
+    """A header with `layers` layers of 2 key-value heads 16 wide: 128 bytes of cache per token and layer."""
+    return {
+        "general.architecture": "llama",
+        "llama.block_count": layers,
+        "llama.embedding_length": 64,
+        "llama.attention.head_count": 4,
+        "llama.attention.head_count_kv": 2,
+        "tokenizer.ggml.tokens": ["<s>", "</s>", "ciao"],
+    }
+
+
+WEIGHTS = {
+    "tiny-Q4_K_M.gguf": gguf_file(tiny_header(2), b"tiny weights " * 300),
+    "small-Q8_0.gguf": gguf_file(tiny_header(4), b"small weights " * 900),
+}
 
 STAND_IN = textwrap.dedent(f"""\
     #!{sys.executable}
@@ -63,6 +100,10 @@ async def fake_hub(monkeypatch):
 
     async def resolve(request):
         name, data = request.match_info["file"], WEIGHTS[request.match_info["file"]]
+        if request.http_range.stop is not None:  # the first bytes, for the header, when a model is added
+            stop = min(request.http_range.stop, len(data))
+            headers = {"Content-Range": f"bytes 0-{stop - 1}/{len(data)}"}
+            return web.Response(body=data[:stop], status=206, headers=headers)
         if request.http_range.start:  # the rest of a file, after an interrupted download
             downloads.append(f"{name} from {request.http_range.start}")
             headers = {"Content-Range": f"bytes {request.http_range.start}-{len(data) - 1}/{len(data)}"}
@@ -105,9 +146,10 @@ def free_port() -> int:
 
 
 class Node:
-    """One device: the real agent, its doors on loopback, and the stand-in llama-server."""
+    """One device: the real agent, its doors on loopback, and the stand-in llama-server. Its downloads are on, as by
+    default, but run only when a test calls them: the loop that fetches the plan's share is not started."""
 
-    def __init__(self, me: identity.Identity, name: str, lend: str = "always", download: bool = False):
+    def __init__(self, me: identity.Identity, name: str, lend: str = "always", download: bool = True):
         self.me = me
         binary = me.root / "llama-server"
         binary.write_text(STAND_IN)
