@@ -46,8 +46,16 @@ def here(root) -> tuple[hardware.Hardware, Device, Files]:
 
 def _when(moment: str) -> str:
     """A manifest's UTC moment in this device's local time."""
-    utc = datetime.datetime.strptime(moment, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=datetime.UTC)
+    utc = datetime.datetime.strptime(moment, manifest.MOMENT).replace(tzinfo=datetime.UTC)
     return utc.astimezone().strftime("%d %b %Y %H:%M")
+
+
+def settled(me: identity.Identity) -> manifest.Manifest:
+    """This device's manifest, declaring this device first when it was paired before the network had one."""
+    try:
+        return manifest.settle(me, hardware.detect(me.root / "models").name)
+    except ValueError as refusal:
+        raise SystemExit(f"{str(refusal).capitalize()}.") from None
 
 
 def create(args) -> None:
@@ -67,6 +75,7 @@ async def invite() -> None:
     me = identity.load(root)
     if not me.invites:
         raise SystemExit("In a network with a server, new devices are invited from the server.")
+    settled(me)
     settings = identity.settings(root)
     name = hardware.detect(root / "models").name
     server = (
@@ -147,6 +156,8 @@ def devices(args) -> None:
     online = {device["device"] for device in network["devices"]} if network else set()
     revoked = len(held.entries) - len(held.admitted)
     print(f"Network {me.network!r}: {len(held.admitted)} devices admitted, {revoked} revoked")
+    if not held.entries:
+        print("This network was made before manifests: each device is declared when it starts.")
     for entry in held.entries:
         notes = ["this device" if entry.device == me.device else ""]
         if entry.revoked is None:
@@ -163,7 +174,7 @@ async def revoke(named: str, yes: bool) -> None:
     me = identity.load(root)
     if not me.invites:
         raise SystemExit("In a network with a server, devices are revoked on the server.")
-    matches = [entry for entry in manifest.load(root).admitted if named in (entry.device, entry.name)]
+    matches = [entry for entry in settled(me).admitted if named in (entry.device, entry.name)]
     if not matches:
         raise SystemExit(f"The manifest admits no device {named!r}: `gramscii-network devices` lists them.")
     if len(matches) > 1:

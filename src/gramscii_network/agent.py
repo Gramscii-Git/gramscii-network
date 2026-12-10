@@ -234,7 +234,7 @@ class Agent:
                 if peer.misses >= MISSES:
                     peer.state = None
                 continue
-            if state["manifest"] != self.manifest.digest:
+            if state.get("manifest") != self.manifest.digest:  # a device older than manifests gives none
                 entries = await self._call(peer.seen, "GET", "/manifest")
                 if entries is not None:
                     self._take_manifest(entries)
@@ -393,8 +393,10 @@ async def run(root) -> None:
     servers = Servers(files, hardware.memory_budget(machine, settings.max_memory), settings.llama_server, root / "logs")
     agent = Agent(me, settings, machine, files, servers)
     agent.session = ClientSession()
-    if not agent.manifest.admits(me.device):
-        raise SystemExit("The manifest does not admit this device: it was revoked, or the network predates manifests.")
+    try:
+        agent.manifest = manifest.settle(me, machine.name)
+    except ValueError as refusal:
+        raise SystemExit(f"{str(refusal).capitalize()}.") from None
     gateway = await _site(agent.serving.app(), "127.0.0.1", settings.gateway_port)
     await agent.door.open("0.0.0.0", settings.peer_port)
     await agent.announce()

@@ -3,6 +3,11 @@ certificate it was given, and every device revoked since. Each entry is signed w
 may pass on entries it did not sign and no device without that key can forge one. A device's door answers only the
 devices the manifest admits, each with the certificate it declares.
 
+A network made before manifests existed (gramscii-network 0.1) gets one without pairing again: a certificate the
+network's key signed before the manifest's first admission comes from a pairing its owner confirmed then. A device
+that holds the network's key declares itself when it starts, the server declares each member when it registers, and
+until then the doors answer such a device. A certificate signed later and never declared stays refused.
+
 Revoking a device takes it out of the network. With a server, only the server holds the network's key, so marking
 the device revoked is enough. Without a server every device holds that key, the revoked one too: the device that
 revokes makes a new network key and hands it, over TLS, to every device that stays; a device that cannot be reached
@@ -30,17 +35,18 @@ from . import identity
 log = logging.getLogger("gramscii-network")
 
 KINDS = ("computer", "phone")
+MOMENT = "%Y-%m-%dT%H:%M:%S.%fZ"  # UTC, as entries record when a device was admitted or revoked
 
 
 def now() -> str:
-    return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return datetime.datetime.now(datetime.UTC).strftime(MOMENT)
 
 
 def fingerprint(der: bytes) -> str:
     return hashlib.sha256(der).hexdigest()
 
 
-def _check_declaration(name, kind) -> None:
+def check_declaration(name, kind) -> None:
     if not (isinstance(name, str) and 0 < len(name) <= 64 and name.isprintable()):
         raise ValueError("a device's name is 1 to 64 printable characters")
     if kind not in KINDS:
@@ -49,7 +55,7 @@ def _check_declaration(name, kind) -> None:
 
 def check_request(request: dict) -> None:
     """What a device asks for when it pairs: a public key to certify, its name and its kind."""
-    _check_declaration(request.get("name"), request.get("kind"))
+    check_declaration(request.get("name"), request.get("kind"))
     if not isinstance(request.get("key"), str):
         raise ValueError("the request names no public key")
     serialization.load_pem_public_key(request["key"].encode())
@@ -88,6 +94,17 @@ class Manifest:
         that is the certificate it declared."""
         entry = self.get(device)
         return entry is not None and entry.revoked is None and certificate in (None, entry.fingerprint)
+
+    def adoptable(self, device: str, certificate: x509.Certificate) -> bool:
+        """Whether `device` is unknown here and its certificate was signed before the first admission: a device
+        paired before the network had a manifest, not declared yet."""
+        if self.get(device) is not None:
+            return False
+        if not self.entries:
+            return True
+        first = datetime.datetime.strptime(min(entry.admitted for entry in self.entries), MOMENT)
+        signed_at = certificate.not_valid_before_utc + identity.BACKDATE
+        return signed_at + datetime.timedelta(seconds=1) <= first.replace(tzinfo=datetime.UTC)
 
     @property
     def admitted(self) -> tuple[Entry, ...]:
@@ -143,7 +160,7 @@ def verified(network_pem: bytes, entries: list[dict]) -> Manifest:
                 certificate.verify_directly_issued_by(authority)
             if identity.names(certificate) != [entry.device]:
                 raise ValueError(f"the certificate of {entry.device} names another device")
-            _check_declaration(entry.name, entry.kind)
+            check_declaration(entry.name, entry.kind)
             kept.append(entry)
         except (TypeError, ValueError, InvalidSignature, x509.ExtensionNotFound) as refusal:
             device = item.get("device") if isinstance(item, dict) else None
@@ -206,6 +223,24 @@ def declare(me: identity.Identity, device: str, name: str, kind: str, certificat
     entry = signed(key, device=device, name=name, kind=kind, certificate=certificate, admitted=now(), revoked=None)
     update(me.root, lambda held: merge(held, Manifest((entry,))))
     return entry
+
+
+def settle(me: identity.Identity, name: str) -> Manifest:
+    """This device's manifest before it starts or invites. A device paired before its network had a manifest
+    declares itself when it holds the network's key; a member waits for the server, which declares it when it
+    registers. A device revoked, or never declared since, may only pair again."""
+    certificate = x509.load_pem_x509_certificate((me.root / "device.pem").read_bytes())
+    held = load(me.root)
+    entry = held.get(me.device)
+    if entry is not None and entry.revoked is not None:
+        raise ValueError("this device was revoked from the network: it can only pair again")
+    if entry is None and not held.adoptable(me.device, certificate):
+        raise ValueError("the manifest does not declare this device: it can only pair again")
+    if entry is None and me.invites:
+        declare(me, me.device, name, "computer", identity.pem(certificate))
+        log.info("this device, paired before the network had a manifest, is now declared in it")
+        held = load(me.root)
+    return held
 
 
 def create(root: Path, network: str, server: bool, name: str) -> identity.Identity:

@@ -31,6 +31,9 @@ llama_server = "llama-server"
 """
 
 
+BACKDATE = datetime.timedelta(minutes=5)  # a certificate is valid from this long before it is signed, for slow clocks
+
+
 def home() -> Path:
     return Path(os.environ.get("GRAMSCII_NETWORK_HOME", Path.home() / ".gramscii-network"))
 
@@ -173,7 +176,7 @@ def _certificate(
         .issuer_name(issuer.subject if issuer else name)
         .public_key(public)
         .serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_before(now - BACKDATE)
         .not_valid_after(now + datetime.timedelta(days=3650))
         .add_extension(x509.BasicConstraints(ca=authority, path_length=0 if authority else None), critical=True)
         .add_extension(x509.SubjectKeyIdentifier.from_public_key(public), critical=False)

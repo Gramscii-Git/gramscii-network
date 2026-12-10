@@ -7,6 +7,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from aiohttp import web
+from cryptography import x509
 
 from . import identity, manifest
 from .discovery import Seen
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("gramscii-network")
 
 DEVICE = web.RequestKey("device", str)  # the admitted device a request comes from
+CERTIFICATE = web.RequestKey("certificate", x509.Certificate)  # the certificate it showed
 
 
 class Door:
@@ -27,6 +29,7 @@ class Door:
         self.runner: web.AppRunner | None = None
         self.address: tuple[str, int] | None = None
         self.refused: set[str] = set()  # devices already reported as refused
+        self.waiting: set[str] = set()  # devices paired before the manifest, already reported as answered
 
     @web.middleware
     async def admitted(self, request: web.Request, handler) -> web.StreamResponse:
@@ -36,10 +39,18 @@ class Door:
         if ssl_object is None:
             return error(403, "this door speaks only TLS", "not_admitted")
         device = identity.device_of(ssl_object.getpeercert())
-        shown = manifest.fingerprint(ssl_object.getpeercert(binary_form=True))
+        der = ssl_object.getpeercert(binary_form=True)
+        certificate = x509.load_der_x509_certificate(der)
+        shown = manifest.fingerprint(der)
         if device is not None and not agent.manifest.admits(device, shown):
             agent.reread_manifest()  # an invitation on this device may have just declared it
-        if device is None or not agent.manifest.admits(device, shown):
+        if device is not None and agent.manifest.adoptable(device, certificate):
+            if device not in self.waiting:
+                self.waiting.add(device)
+                log.info(
+                    "device %s, paired before the network had a manifest, is answered until it is declared", device
+                )
+        elif device is None or not agent.manifest.admits(device, shown):
             if device not in self.refused:
                 self.refused.add(device)
                 log.warning(
@@ -48,6 +59,7 @@ class Door:
             return error(403, "this device is not admitted to the network", "not_admitted")
         self.refused.discard(device)
         request[DEVICE] = device
+        request[CERTIFICATE] = certificate
         return await handler(request)
 
     async def send_state(self, request: web.Request) -> web.Response:
@@ -80,6 +92,16 @@ class Door:
                 "a device registering from %s spoke for %s, which its certificate does not name", request.remote, device
             )
             return error(403, "a device registers only as the device its certificate names", "forbidden")
+        if agent.manifest.get(device) is None:
+            if "kind" not in state:
+                return error(400, "this device runs a gramscii-network older than manifests: upgrade it", "upgrade")
+            try:
+                manifest.check_declaration(state["name"], state["kind"])
+            except ValueError as refusal:
+                return error(400, str(refusal), "invalid_request_error")
+            manifest.declare(agent.me, device, state["name"], state["kind"], identity.pem(request[CERTIFICATE]))
+            agent.reread_manifest()
+            log.info("device %s, paired before the network had a manifest, is now declared in it", state["name"])
         if device not in agent.peers:
             log.info("device %s registered from %s", state["name"], request.remote)
         agent.peers[device] = Peer(Seen(device, (request.remote,), int(data["port"])), state)
