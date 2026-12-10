@@ -1,0 +1,112 @@
+"""Pairing a new device, as Bluetooth does with numeric comparison: both screens show the same six digits and the
+owner of the device already in the network confirms they match. The two devices agree a key by X25519; the new
+device commits to its half before seeing the other's, so a device in the middle cannot pick keys that make the
+digits match. Only after the confirmation does the network's key travel, encrypted with the agreed key."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+from collections.abc import Awaitable, Callable
+
+from aiohttp import ClientSession, ClientTimeout, web
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+WINDOW = 180  # seconds an invitation stays open
+SERVICE = "_gramscii-pair._tcp.local."
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+def _unb64(text: str) -> bytes:
+    return base64.b64decode(text.encode(), validate=True)
+
+
+def _agree(own: X25519PrivateKey, other: bytes, transcript: bytes) -> tuple[bytes, str]:
+    shared = own.exchange(X25519PublicKey.from_public_bytes(other))
+    material = HKDF(hashes.SHA256(), 36, salt=transcript, info=b"gramscii-rete pairing").derive(shared)
+    number = int.from_bytes(material[32:], "big") % 1_000_000
+    return material[:32], f"{number // 1000:03d} {number % 1000:03d}"
+
+
+def _public(key: X25519PrivateKey) -> bytes:
+    return key.public_key().public_bytes_raw()
+
+
+class Invitation:
+    """One device may pair through an invitation; it closes after a pairing, a refusal or WINDOW seconds."""
+
+    def __init__(self, bundle: dict, confirm: Callable[[str], Awaitable[bool]]):
+        self.bundle = bundle
+        self.confirm = confirm
+        self.key = X25519PrivateKey.generate()
+        self.commitment: bytes | None = None
+        self.done = asyncio.get_running_loop().create_future()
+
+    def app(self) -> web.Application:
+        app = web.Application()
+        app.router.add_post("/commit", self._commit)
+        app.router.add_post("/reveal", self._reveal)
+        return app
+
+    def _finish(self, paired: bool) -> None:
+        if not self.done.done():
+            self.done.set_result(paired)
+
+    async def _commit(self, request: web.Request) -> web.Response:
+        if self.commitment is not None:
+            return web.json_response({"error": "this invitation is already in use"}, status=409)
+        self.commitment = _unb64((await request.json())["commitment"])
+        if len(self.commitment) != 32:
+            self._finish(False)
+            return web.json_response({"error": "bad commitment"}, status=400)
+        return web.json_response({"public": _b64(_public(self.key))})
+
+    async def _reveal(self, request: web.Request) -> web.Response:
+        if self.commitment is None or self.done.done():
+            return web.json_response({"error": "no pairing in progress"}, status=409)
+        data = await request.json()
+        other, nonce = _unb64(data["public"]), _unb64(data["nonce"])
+        if hashlib.sha256(other + nonce).digest() != self.commitment:
+            self._finish(False)
+            return web.json_response({"error": "the key does not match its commitment"}, status=403)
+        transcript = self.commitment + _public(self.key) + other
+        key, digits = _agree(self.key, other, transcript)
+        if not await self.confirm(digits):
+            self._finish(False)
+            return web.json_response({"error": "refused on the other device"}, status=403)
+        sealed_nonce = os.urandom(12)
+        box = ChaCha20Poly1305(key).encrypt(sealed_nonce, json.dumps(self.bundle).encode(), transcript)
+        self._finish(True)
+        return web.json_response({"nonce": _b64(sealed_nonce), "box": _b64(box)})
+
+
+async def join(address: str, port: int, show: Callable[[str], None]) -> dict:
+    """Pairs with the invitation at address:port; `show` displays the digits to compare. Returns the bundle."""
+    key = X25519PrivateKey.generate()
+    nonce = os.urandom(32)
+    commitment = hashlib.sha256(_public(key) + nonce).digest()
+    base = f"http://{address}:{port}"
+    async with ClientSession(timeout=ClientTimeout(total=WINDOW + 30)) as session:
+        async with session.post(f"{base}/commit", json={"commitment": _b64(commitment)}) as response:
+            answer = await response.json()
+            if response.status != 200:
+                raise SystemExit(f"Pairing refused: {answer['error']}")
+        other = _unb64(answer["public"])
+        transcript = commitment + other + _public(key)
+        sealing, digits = _agree(key, other, transcript)
+        show(digits)
+        async with session.post(
+            f"{base}/reveal", json={"public": _b64(_public(key)), "nonce": _b64(nonce)}
+        ) as response:
+            answer = await response.json()
+            if response.status != 200:
+                raise SystemExit(f"Pairing refused: {answer['error']}")
+    opened = ChaCha20Poly1305(sealing).decrypt(_unb64(answer["nonce"]), _unb64(answer["box"]), transcript)
+    return json.loads(opened)

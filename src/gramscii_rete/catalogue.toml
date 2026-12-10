@@ -1,0 +1,51 @@
+# The models the network may serve, most important first: when memory is short, the first ones win.
+# Every file is pinned by its revision and sha256. `flags` are llama-server arguments after -m, --host and --port.
+# Every device must run the same catalogue: devices with another one are routed to, never planned with.
+
+[[model]]
+name = "embeddinggemma-300m"
+url = "https://huggingface.co/unsloth/embeddinggemma-300m-GGUF/resolve/6661a6504c30d8304af13455cb4a5d4f5bc6011f/embeddinggemma-300M-BF16.gguf"
+sha256 = "95a1f284251f78a1409a9c9e52dd4026c2180b13a90a5ede2a878bb8141fba08"
+bytes = 612429792
+context = 2048
+flags = ["--embedding", "--pooling", "mean", "-b", "2048", "-ub", "2048"]
+
+[[model]]
+name = "qwen3.5-4b"
+url = "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf"
+sha256 = "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+bytes = 2740937888
+context = 16384
+flags = []
+
+[[model]]
+name = "qwen3.5-0.8b"
+url = "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q8_0.gguf"
+sha256 = "0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c"
+bytes = 811843840
+context = 8192
+flags = []
+
+[[model]]
+name = "qwen3-reranker-0.6b"
+url = "https://huggingface.co/Gramscii-IT/Qwen3-Reranker-0.6B-GGUF/resolve/77ec86075de04ceda0de56c800adf08504f8ae19/qwen3-reranker-0.6b-f16-instruct.gguf"
+sha256 = "339e184dd6a96df0936a3b6c87fd793be7d12f9ca0552f089587058f67c3ce5d"
+bytes = 1197630880
+context = 8192
+flags = ["--reranking", "--pooling", "rank"]
+
+[[model]]
+name = "qwen3.5-9b"
+url = "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf"
+sha256 = "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"
+bytes = 5680522464
+context = 16384
+flags = []
+
+[[model]]
+name = "qwen3.5-35b-a3b"
+url = "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/bc014a17be43adabd7066b7a86075ff935c6a4e2/Qwen3.5-35B-A3B-Q4_K_M.gguf"
+sha256 = "3b46d1066bc91cc2d613e3bc22ce691dd77e6f0d33c9060690d24ce6de494375"
+bytes = 22016023168
+context = 16384
+flags = []
