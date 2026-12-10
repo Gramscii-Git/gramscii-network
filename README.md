@@ -125,7 +125,9 @@ A model needs, when loaded, its file size and a tenth more, plus the cache of it
 llama.cpp's buffers. llama-server allocates the cache for every token of `--context` when it starts, so the context
 weighs as much as the file: 65,536 tokens take Qwen3-Embedding-0.6B from 0.64 GB on disk to 8.15 GiB loaded. `add`
 reads what each token takes from the file's header: a key and a value of 16 bits for every key-value head of every
-layer. The figure is an upper bound for models whose layers see only a window of the context.
+layer. The figure is an upper bound for models whose layers see only a window of the context. Measured with
+llama-server on Qwen3-Embedding-0.6B, the cache took 448 MiB at 4,096 tokens and 7,168 MiB at 65,536, as `add`
+computes; the buffers took about 90 MiB, so the estimate stays about 0.45 GiB above what that model uses.
 
 Example, two devices and four models:
 
