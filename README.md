@@ -470,9 +470,6 @@ web/build.sh            # the phone app, into src/gramscii_network/web
 cd web && cargo test    # the phone's pairing, against the values the computer's tests hold
 ```
 
-The workflow `.github/workflows/tests.yml` runs the tests, Ruff and the phone app's tests and build on GitHub for every
-push and pull request, on Linux and macOS with Python 3.12 and 3.13.
-
 The phone app needs Rust with the `wasm32-unknown-unknown` target, and `wasm-bindgen-cli` at the version
 `web/Cargo.lock` names (`cargo install wasm-bindgen-cli --version <it> --locked`). A package refuses to build
 without the app.
