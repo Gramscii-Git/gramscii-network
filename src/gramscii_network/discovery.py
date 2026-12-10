@@ -11,7 +11,8 @@ import psutil
 from zeroconf import IPVersion, ServiceStateChange, Zeroconf
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
-SERVICE = "_gramscii-rete._tcp.local."
+# A DNS-SD service name holds at most 15 characters.
+SERVICE = "_gramscii-net._tcp.local."
 
 
 def addresses() -> list[str]:

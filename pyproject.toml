@@ -1,8 +1,10 @@
 [project]
-name = "gramscii-rete"
+name = "gramscii-network"
 version = "0.1.0"
-description = "Computers and phones on one private wifi share their local AI models"
+description = "Devices on one private network share their local AI models"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "aiohttp>=3.14.5",
@@ -12,7 +14,7 @@ dependencies = [
 ]
 
 [project.scripts]
-gramscii-rete = "gramscii_rete.cli:main"
+gramscii-network = "gramscii_network.cli:main"
 
 [build-system]
 requires = ["hatchling"]

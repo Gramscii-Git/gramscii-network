@@ -436,7 +436,7 @@ wheels = [
 ]
 
 [[package]]
-name = "gramscii-rete"
+name = "gramscii-network"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

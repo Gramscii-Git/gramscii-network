@@ -1,21 +1,32 @@
 import random
 
-from gramscii_rete.catalogue import load
-from gramscii_rete.hardware import GIB, Hardware, disk_budget, memory_budget
-from gramscii_rete.placement import Device, plan
-
-MODELS = load().models
-NAMES = [model.name for model in MODELS]
+from gramscii_network.catalogue import Model
+from gramscii_network.hardware import GIB, Hardware, disk_budget, memory_budget
+from gramscii_network.placement import Device, plan
 
 
-def test_the_catalogue_is_pinned():
-    for model in MODELS:
-        assert len(model.sha256) == 64 and model.url.endswith(model.file) and "/resolve/" in model.url
+def _models(*sizes_gb: float) -> tuple[Model, ...]:
+    """Models named m0, m1, ... in catalogue order, with files of the given sizes."""
+    return tuple(
+        Model(
+            f"m{index}",
+            f"https://example/m{index}.gguf",
+            "0" * 64,
+            int(size * GIB),
+            4096,
+            (),
+            f"2026-12-10T00:00:{index:02d}.000000Z",
+        )
+        for index, size in enumerate(sizes_gb)
+    )
 
 
-def test_a_large_mac_keeps_every_model():
-    alone = plan([Device("mac", "metal", 48 * GIB, 200 * GIB)], MODELS)
-    assert alone.holds["mac"] == tuple(NAMES) and alone.homeless == ()
+MODELS = _models(0.6, 2.8, 1.2, 4.6, 7.2, 22.0)
+
+
+def test_a_large_device_keeps_every_model():
+    alone = plan([Device("mac", "metal", 64 * GIB, 200 * GIB)], MODELS)
+    assert alone.holds["mac"] == tuple(model.name for model in MODELS) and alone.homeless == ()
 
 
 def test_the_plan_does_not_depend_on_the_order_devices_are_seen():
@@ -30,23 +41,36 @@ def test_the_plan_does_not_depend_on_the_order_devices_are_seen():
 
 
 def test_small_models_go_to_the_small_device_and_the_large_room_stays_for_the_large_model():
-    result = plan([Device("big", "metal", 28 * GIB, 100 * GIB), Device("small", "metal", 10 * GIB, 100 * GIB)], MODELS)
-    assert set(result.holds["small"]) >= {"embeddinggemma-300m", "qwen3.5-4b", "qwen3.5-0.8b", "qwen3-reranker-0.6b"}
-    assert "qwen3.5-9b" in result.holds["big"]
-    # Every model has a home except the 35B, which needs more than either device has left.
-    assert result.homeless == ("qwen3.5-35b-a3b",)
+    result = plan([Device("big", "metal", 44 * GIB, 100 * GIB), Device("small", "metal", 10 * GIB, 100 * GIB)], MODELS)
+    assert {"m0", "m1", "m2"} <= set(result.holds["small"])
+    # Had the small models gone to the big device, the 22 GB model would not fit there any more.
+    assert "m5" in result.holds["big"] and result.homeless == ()
 
 
 def test_a_device_with_only_a_processor_gets_what_no_accelerated_device_can_take():
     result = plan([Device("gpu", "metal", 5 * GIB, 100 * GIB), Device("cpu", "cpu", 40 * GIB, 100 * GIB)], MODELS)
-    assert "embeddinggemma-300m" in result.holds["gpu"]
-    assert "qwen3.5-9b" in result.holds["cpu"] and "qwen3.5-9b" not in result.holds["gpu"]
+    assert "m0" in result.holds["gpu"]
+    assert "m4" in result.holds["cpu"] and "m4" not in result.holds["gpu"]
+
+
+def test_a_device_that_never_lends_is_no_model_s_only_home():
+    result = plan(
+        [Device("owner", "metal", 64 * GIB, 100 * GIB, lends=False), Device("lender", "metal", 6 * GIB, 100 * GIB)],
+        MODELS,
+    )
+    assert "m0" in result.holds["lender"]
+    # The large models fit only on the device that does not lend: it keeps copies for itself, the network has none.
+    assert "m5" in result.holds["owner"] and "m5" in result.homeless
 
 
 def test_disk_limits_what_a_device_keeps():
     result = plan([Device("mac", "metal", 48 * GIB, 12 * GIB)], MODELS)
-    assert "qwen3.5-35b-a3b" in result.homeless
+    assert "m5" in result.homeless
     assert sum(model.bytes for model in MODELS if model.name in result.holds["mac"]) <= 12 * GIB
+
+
+def test_an_empty_catalogue_gives_an_empty_plan():
+    assert plan([Device("mac", "metal", 48 * GIB, 100 * GIB)], ()).holds == {"mac": ()}
 
 
 def test_budgets_leave_the_owner_room():

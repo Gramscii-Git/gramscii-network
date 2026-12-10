@@ -15,6 +15,7 @@ class Device:
     accelerator: str
     memory: int  # memory budget for models, bytes
     disk: int  # disk budget for model files, bytes
+    lends: bool = True  # false when the owner never lends: the device keeps copies for itself only
 
 
 @dataclass(frozen=True)
@@ -24,9 +25,9 @@ class Plan:
 
 
 def plan(devices: list[Device], models: tuple[Model, ...]) -> Plan:
-    """First every model, most important first, gets one home: the device with the least room that still fits
-    it, so the large rooms stay free for the large models. Then every device fills what room is left with
-    copies of the smallest models, which keeps frequent small work on the device that asks for it."""
+    """First every model, earliest in the catalogue first, gets one home: the lending device with the least room
+    that still fits it, so the large rooms stay free for the large models. Then every device fills what room is
+    left with copies of the smallest models, which keeps frequent small work on the device that asks for it."""
     free = {device.id: [device.memory, device.disk] for device in devices}
     holds: dict[str, set[str]] = {device.id: set() for device in devices}
 
@@ -40,7 +41,7 @@ def plan(devices: list[Device], models: tuple[Model, ...]) -> Plan:
 
     homeless = []
     for model in models:
-        rooms = [device for device in devices if fits(device, model)]
+        rooms = [device for device in devices if device.lends and fits(device, model)]
         if not rooms:
             homeless.append(model.name)
             continue

@@ -1,5 +1,6 @@
-"""The network's key and this device's certificate. Every paired device holds the network key, so any of them
-can pair a new one; devices only talk over TLS where both sides show a certificate signed by that key."""
+"""The network's key and this device's certificate. Devices only talk over TLS where both sides show a certificate
+signed by the network's key. Without a server every device holds that key, so any of them can pair a new one; with
+a server only the server holds it. A device's own private key never leaves it."""
 
 import datetime
 import hashlib
@@ -30,7 +31,7 @@ llama_server = "llama-server"
 
 
 def home() -> Path:
-    return Path(os.environ.get("GRAMSCII_RETE_HOME", Path.home() / ".gramscii-rete"))
+    return Path(os.environ.get("GRAMSCII_NETWORK_HOME", Path.home() / ".gramscii-network"))
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,12 @@ class Identity:
     root: Path
     network: str  # the network's name, chosen at creation
     device: str  # this device's id
+    role: str  # "mesh" without a server, "server", or "member" of a network with a server
+    server: dict | None  # for a member, how to reach the server: its device id, addresses and port
+
+    @property
+    def invites(self) -> bool:
+        return (self.root / "network.key").exists()
 
     @property
     def network_id(self) -> str:
@@ -72,12 +79,22 @@ class Identity:
         )
         return hashlib.sha256(der).hexdigest()[:16]
 
-    def bundle(self) -> dict:
-        """What a new device receives when it is paired."""
+    def bundle(self, public_key: str, server: dict | None) -> dict:
+        """What a new device receives when it is paired: its certificate for the public key it sent, and the
+        network's key too when there is no server."""
+        authority = x509.load_pem_x509_certificate((self.root / "network.pem").read_bytes())
+        authority_key = serialization.load_pem_private_key((self.root / "network.key").read_bytes(), password=None)
+        device = secrets.token_hex(6)
+        certificate = _certificate(
+            device, serialization.load_pem_public_key(public_key.encode()), authority, authority_key, authority=False
+        )
         return {
             "network": self.network,
+            "device": device,
             "certificate": (self.root / "network.pem").read_text(),
-            "key": (self.root / "network.key").read_text(),
+            "device_certificate": certificate.public_bytes(serialization.Encoding.PEM).decode(),
+            "key": (self.root / "network.key").read_text() if server is None else None,
+            "server": server,
         }
 
     def context(self, server: bool) -> ssl.SSLContext:
@@ -91,7 +108,7 @@ class Identity:
 
 def hostname(device: str) -> str:
     """The name a device's certificate carries: a client reaching a peer by address checks it against this."""
-    return f"{device}.gramscii-rete"
+    return f"{device}.gramscii-network"
 
 
 def _write(path: Path, data: bytes, secret: bool) -> None:
@@ -105,10 +122,11 @@ def _key_pem(key: ec.EllipticCurvePrivateKey) -> bytes:
     )
 
 
-def _certificate(subject: str, key, issuer: x509.Certificate | None, issuer_key, authority: bool) -> x509.Certificate:
+def _certificate(
+    subject: str, public, issuer: x509.Certificate | None, issuer_key, authority: bool
+) -> x509.Certificate:
     now = datetime.datetime.now(datetime.UTC)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)])
-    public = key.public_key()
     issuer_public = issuer_key.public_key()
     builder = (
         x509.CertificateBuilder()
@@ -147,36 +165,48 @@ def _prepare(root: Path) -> None:
     root.chmod(0o700)
 
 
-def _install(root: Path, network: str, certificate: x509.Certificate, key) -> Identity:
-    device = secrets.token_hex(6)
-    _write(root / "network.pem", certificate.public_bytes(serialization.Encoding.PEM), secret=False)
-    _write(root / "network.key", _key_pem(key), secret=True)
-    device_key = ec.generate_private_key(ec.SECP256R1())
-    device_certificate = _certificate(device, device_key, certificate, key, authority=False)
-    _write(root / "device.pem", device_certificate.public_bytes(serialization.Encoding.PEM), secret=False)
-    _write(root / "device.key", _key_pem(device_key), secret=True)
+def _save(root: Path, network: str, device: str, role: str, server: dict | None) -> Identity:
     if not (root / "settings.toml").exists():
         _write(root / "settings.toml", SETTINGS.encode(), secret=False)
-    _write(root / "identity.json", json.dumps({"network": network, "device": device}).encode(), secret=False)
-    return Identity(root, network, device)
+    record = {"network": network, "device": device, "role": role, "server": server}
+    _write(root / "identity.json", json.dumps(record).encode(), secret=False)
+    return Identity(root, network, device, role, server)
 
 
-def create(root: Path, network: str) -> Identity:
+def device_key() -> tuple[ec.EllipticCurvePrivateKey, str]:
+    """A new device key and its public half, as PEM."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    public = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return key, public.decode()
+
+
+def create(root: Path, network: str, server: bool) -> Identity:
     _prepare(root)
     key = ec.generate_private_key(ec.SECP256R1())
-    return _install(root, network, _certificate(f"gramscii-rete {network}", key, None, key, authority=True), key)
+    authority = _certificate(f"gramscii-network {network}", key.public_key(), None, key, authority=True)
+    _write(root / "network.pem", authority.public_bytes(serialization.Encoding.PEM), secret=False)
+    _write(root / "network.key", _key_pem(key), secret=True)
+    device = secrets.token_hex(6)
+    own, _ = device_key()
+    certificate = _certificate(device, own.public_key(), authority, key, authority=False)
+    _write(root / "device.pem", certificate.public_bytes(serialization.Encoding.PEM), secret=False)
+    _write(root / "device.key", _key_pem(own), secret=True)
+    return _save(root, network, device, "server" if server else "mesh", None)
 
 
-def join(root: Path, bundle: dict) -> Identity:
+def join(root: Path, bundle: dict, key: ec.EllipticCurvePrivateKey) -> Identity:
     _prepare(root)
-    certificate = x509.load_pem_x509_certificate(bundle["certificate"].encode())
-    key = serialization.load_pem_private_key(bundle["key"].encode(), password=None)
-    return _install(root, bundle["network"], certificate, key)
+    _write(root / "network.pem", bundle["certificate"].encode(), secret=False)
+    if bundle["key"] is not None:
+        _write(root / "network.key", bundle["key"].encode(), secret=True)
+    _write(root / "device.pem", bundle["device_certificate"].encode(), secret=False)
+    _write(root / "device.key", _key_pem(key), secret=True)
+    return _save(root, bundle["network"], bundle["device"], "member" if bundle["server"] else "mesh", bundle["server"])
 
 
 def load(root: Path) -> Identity:
     path = root / "identity.json"
     if not path.exists():
-        raise SystemExit("This device is in no network yet: run `gramscii-rete create` or `gramscii-rete join`.")
+        raise SystemExit("This device is in no network yet: run `gramscii-network create` or `gramscii-network join`.")
     data = json.loads(path.read_text())
-    return Identity(root, data["network"], data["device"])
+    return Identity(root, data["network"], data["device"], data["role"], data["server"])

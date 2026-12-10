@@ -2,9 +2,11 @@
 needs it and stops after IDLE seconds without one, so the owner gets the memory back."""
 
 import asyncio
+import fcntl
 import hashlib
 import socket
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,6 +20,10 @@ START = 300  # seconds a model may take to load
 
 class Busy(Exception):
     """The models already serving requests leave no memory for this one."""
+
+
+class Downloading(Exception):
+    """Another process on this device is downloading the same file."""
 
 
 class Files:
@@ -44,21 +50,40 @@ class Files:
         """Bytes of the catalogue's files already on this device."""
         return sum(model.bytes for model in models if self.ready(model))
 
-    async def fetch(self, model: Model, session: ClientSession) -> None:
+    async def fetch(
+        self,
+        model: Model,
+        session: ClientSession,
+        url: str,
+        progress: Callable[[int, int], None] | None = None,
+        **options,
+    ) -> None:
+        """Downloads the model's file from `url` and keeps it only if its sha256 is the catalogue's."""
         path = self.path(model)
         partial = path.with_name(path.name + ".part")
-        digest = hashlib.sha256()
-        async with session.get(model.url, timeout=ClientTimeout(total=None, sock_read=120)) as response:
-            response.raise_for_status()
-            with partial.open("wb") as out:
-                async for chunk in response.content.iter_chunked(1 << 20):
-                    digest.update(chunk)
-                    out.write(chunk)
-        if digest.hexdigest() != model.sha256:
-            partial.unlink()
-            raise ValueError(f"{model.file}: sha256 {digest.hexdigest()} is not the catalogue's {model.sha256}")
-        partial.replace(path)
-        path.with_name(path.name + ".sha256").write_text(model.sha256 + "\n")
+        with path.with_name(path.name + ".lock").open("w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Downloading(model.name) from None
+            if self.ready(model):
+                return
+            digest = hashlib.sha256()
+            done = 0
+            async with session.get(url, timeout=ClientTimeout(total=None, sock_read=120), **options) as response:
+                response.raise_for_status()
+                with partial.open("wb") as out:
+                    async for chunk in response.content.iter_chunked(1 << 20):
+                        digest.update(chunk)
+                        out.write(chunk)
+                        done += len(chunk)
+                        if progress:
+                            progress(done, model.bytes)
+            if digest.hexdigest() != model.sha256:
+                partial.unlink()
+                raise ValueError(f"{model.file}: sha256 {digest.hexdigest()} is not the catalogue's {model.sha256}")
+            partial.replace(path)
+            path.with_name(path.name + ".sha256").write_text(model.sha256 + "\n")
 
 
 def _free_port() -> int:

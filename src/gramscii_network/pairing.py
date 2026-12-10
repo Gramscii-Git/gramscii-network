@@ -1,7 +1,8 @@
 """Pairing a new device, as Bluetooth does with numeric comparison: both screens show the same six digits and the
 owner of the device already in the network confirms they match. The two devices agree a key by X25519; the new
-device commits to its half before seeing the other's, so a device in the middle cannot pick keys that make the
-digits match. Only after the confirmation does the network's key travel, encrypted with the agreed key."""
+device commits to its half, and to the public key it wants certified, before seeing the other's half, so a device
+in the middle can neither pick keys that make the digits match nor swap the key to certify. Only after the
+confirmation does the certificate travel, encrypted with the agreed key."""
 
 import asyncio
 import base64
@@ -30,7 +31,7 @@ def _unb64(text: str) -> bytes:
 
 def _agree(own: X25519PrivateKey, other: bytes, transcript: bytes) -> tuple[bytes, str]:
     shared = own.exchange(X25519PublicKey.from_public_bytes(other))
-    material = HKDF(hashes.SHA256(), 36, salt=transcript, info=b"gramscii-rete pairing").derive(shared)
+    material = HKDF(hashes.SHA256(), 36, salt=transcript, info=b"gramscii-network pairing").derive(shared)
     number = int.from_bytes(material[32:], "big") % 1_000_000
     return material[:32], f"{number // 1000:03d} {number % 1000:03d}"
 
@@ -42,7 +43,7 @@ def _public(key: X25519PrivateKey) -> bytes:
 class Invitation:
     """One device may pair through an invitation; it closes after a pairing, a refusal or WINDOW seconds."""
 
-    def __init__(self, bundle: dict, confirm: Callable[[str], Awaitable[bool]]):
+    def __init__(self, bundle: Callable[[str], dict], confirm: Callable[[str], Awaitable[bool]]):
         self.bundle = bundle
         self.confirm = confirm
         self.key = X25519PrivateKey.generate()
@@ -72,8 +73,8 @@ class Invitation:
         if self.commitment is None or self.done.done():
             return web.json_response({"error": "no pairing in progress"}, status=409)
         data = await request.json()
-        other, nonce = _unb64(data["public"]), _unb64(data["nonce"])
-        if hashlib.sha256(other + nonce).digest() != self.commitment:
+        other, nonce, certify = _unb64(data["public"]), _unb64(data["nonce"]), data["certify"]
+        if hashlib.sha256(other + nonce + certify.encode()).digest() != self.commitment:
             self._finish(False)
             return web.json_response({"error": "the key does not match its commitment"}, status=403)
         transcript = self.commitment + _public(self.key) + other
@@ -81,17 +82,23 @@ class Invitation:
         if not await self.confirm(digits):
             self._finish(False)
             return web.json_response({"error": "refused on the other device"}, status=403)
+        try:
+            bundle = self.bundle(certify)
+        except ValueError:
+            self._finish(False)
+            return web.json_response({"error": "the key to certify is not a public key"}, status=400)
         sealed_nonce = os.urandom(12)
-        box = ChaCha20Poly1305(key).encrypt(sealed_nonce, json.dumps(self.bundle).encode(), transcript)
+        box = ChaCha20Poly1305(key).encrypt(sealed_nonce, json.dumps(bundle).encode(), transcript)
         self._finish(True)
         return web.json_response({"nonce": _b64(sealed_nonce), "box": _b64(box)})
 
 
-async def join(address: str, port: int, show: Callable[[str], None]) -> dict:
-    """Pairs with the invitation at address:port; `show` displays the digits to compare. Returns the bundle."""
+async def join(address: str, port: int, certify: str, show: Callable[[str], None]) -> dict:
+    """Pairs with the invitation at address:port, asking a certificate for the PEM public key `certify`; `show`
+    displays the digits to compare. Returns the bundle."""
     key = X25519PrivateKey.generate()
     nonce = os.urandom(32)
-    commitment = hashlib.sha256(_public(key) + nonce).digest()
+    commitment = hashlib.sha256(_public(key) + nonce + certify.encode()).digest()
     base = f"http://{address}:{port}"
     async with ClientSession(timeout=ClientTimeout(total=WINDOW + 30)) as session:
         async with session.post(f"{base}/commit", json={"commitment": _b64(commitment)}) as response:
@@ -102,9 +109,8 @@ async def join(address: str, port: int, show: Callable[[str], None]) -> dict:
         transcript = commitment + other + _public(key)
         sealing, digits = _agree(key, other, transcript)
         show(digits)
-        async with session.post(
-            f"{base}/reveal", json={"public": _b64(_public(key)), "nonce": _b64(nonce)}
-        ) as response:
+        reveal = {"public": _b64(_public(key)), "nonce": _b64(nonce), "certify": certify}
+        async with session.post(f"{base}/reveal", json=reveal) as response:
             answer = await response.json()
             if response.status != 200:
                 raise SystemExit(f"Pairing refused: {answer['error']}")
