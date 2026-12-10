@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import fcntl
+import json
 import socket
 import ssl
 import time
@@ -417,6 +418,21 @@ async def test_a_device_deletes_only_its_own_files_a_day_after_it_saw_their_mode
         assert a.files.ready(tiny)
     keeper.prune()
     assert sorted(root.iterdir()) == sorted(others)
+
+
+async def test_the_day_after_a_removal_goes_on_across_a_restart_and_a_sleep(mesh):
+    a, _, tiny = mesh
+    await a.agent.keeper.download(tiny)
+    a.agent.catalogue = a.agent.catalogue.remove("tiny")
+    a.agent.keeper.prune()
+    kept = a.me.root / keeping.SEEN
+    seen = json.loads(kept.read_text())[tiny.sha256]
+    assert abs(seen - time.time()) < 60  # by the clock that runs on while the device sleeps
+    kept.write_text(json.dumps({tiny.sha256: seen - keeping.GRACE}))  # a day has passed, the device asleep or off
+    a.agent.keeper = keeping.Keeper(a.agent)  # and it starts again
+    assert a.files.ready(tiny)
+    a.agent.keeper.prune()
+    assert not a.files.ready(tiny)
 
 
 async def test_a_device_deletes_the_file_of_a_model_removed_while_it_runs(mesh, monkeypatch):

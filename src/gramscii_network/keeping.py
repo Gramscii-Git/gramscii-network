@@ -2,6 +2,7 @@
 otherwise; on the server it fetches the file a member asks for; and it deletes the files it holds for nothing, when
 the disk is needed for its share or a day after it first saw their model removed."""
 
+import json
 import logging
 import time
 from typing import TYPE_CHECKING
@@ -19,6 +20,7 @@ log = logging.getLogger("gramscii-network")
 RETRY = 600  # seconds before a failed download is tried again
 PREPARING = 30  # seconds before asking again for a file the server is still fetching
 GRACE = 86400  # seconds a removed model's file stays, so a model removed by mistake comes back without a download
+SEEN = "removed.json"  # when this device first saw each removed model removed, kept across restarts
 
 
 def sources(me: identity.Identity, model: catalogue.Model, client_ssl) -> list[tuple[str, dict]]:
@@ -47,18 +49,24 @@ class Keeper:
         self.agent = agent
         self.waiting: dict[str, float] = {}  # model name -> when its download may be tried again
         self.mirroring: set[str] = set()
-        self.removed: dict[str, float] = {}  # sha256 of a removed model -> when this device first saw it removed
+        # sha256 of a removed model -> when this device first saw it removed, by its own clock, which runs on while it
+        # sleeps or is off
+        seen = agent.me.root / SEEN
+        self.removed: dict[str, float] = json.loads(seen.read_text()) if seen.exists() else {}
 
     def prune(self) -> None:
         """Deletes the files of the models the catalogue removed that no model it has shares, GRACE after this device
         first saw them removed: the date a removal carries is the clock of whoever removed, and it may be early."""
-        agent, now = self.agent, time.monotonic()
+        agent, now = self.agent, time.time()
         live = {model.sha256 for model in agent.catalogue.models}
-        self.removed = {
+        removed = {
             model.sha256: self.removed.get(model.sha256, now)
             for model in agent.catalogue.entries
             if model.removed and model.sha256 not in live
         }
+        if removed != self.removed:
+            identity.store(agent.me.root / SEEN, json.dumps(removed).encode(), secret=False)
+        self.removed = removed
         gone = {sha256 for sha256, since in self.removed.items() if now - since >= GRACE}
         for name in agent.files.prune(gone):
             log.info("deleted %s: its model was removed from the catalogue", name)

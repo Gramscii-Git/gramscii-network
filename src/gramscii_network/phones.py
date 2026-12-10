@@ -40,8 +40,8 @@ APP = Path(__file__).parent / "web"  # the built web app
 TYPES = {".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".css": "text/css"}
 INVITATION = "invitation.json"  # written by `invite` while its invitation is open: the port it listens on
 CHALLENGE = 60  # seconds a challenge may be answered
-PER_ADDRESS = 4  # challenges open at once for one address: a new one replaces its oldest, so whoever asks for more
-# fills no memory and takes no other phone's place
+PER_ADDRESS = 4  # challenges open at once for one address: a new one replaces its oldest
+OPEN = 4096  # challenges open at once in all: past that the oldest gives way, so many addresses fill no memory either
 SESSION = 12 * 3600  # seconds a phone's session lasts
 ONLINE = 60  # seconds since its last report a phone counts as online
 REPORT = {"version": str, "storage": int, "memory": float, "wasm_memory": int, "gpu": str}  # what a phone reports
@@ -72,7 +72,8 @@ def _reported(data: dict) -> dict:
 class Phones:
     def __init__(self, agent: "Agent"):
         self.agent = agent
-        self.challenges: dict[str, tuple[str, float]] = {}  # challenge -> the address that asked, until when
+        # challenge -> the address that asked, until when; all last CHALLENGE seconds, so the oldest come first
+        self.challenges: dict[str, tuple[str, float]] = {}
         self.sessions: dict[str, tuple[str, float]] = {}  # token -> phone, until when
         self.reports: dict[str, dict] = {}  # phone -> its last report, with when it came
         self.runners: list[web.AppRunner] = []
@@ -164,9 +165,11 @@ class Phones:
         self.challenges = {key: held for key, held in self.challenges.items() if held[1] > now}
         self.sessions = {key: held for key, held in self.sessions.items() if held[1] > now}
         address = request.remote or ""
-        own = sorted((until, key) for key, (asker, until) in self.challenges.items() if asker == address)
-        for _, key in own[: max(0, len(own) - PER_ADDRESS + 1)]:
+        own = [key for key, (asker, _) in self.challenges.items() if asker == address]
+        for key in own[: max(0, len(own) - PER_ADDRESS + 1)]:
             del self.challenges[key]
+        while len(self.challenges) >= OPEN:
+            del self.challenges[next(iter(self.challenges))]
         challenge = base64.b64encode(secrets.token_bytes(32)).decode()
         self.challenges[challenge] = (address, now + CHALLENGE)
         return web.json_response({"challenge": challenge})

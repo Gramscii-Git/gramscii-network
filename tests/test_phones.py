@@ -291,3 +291,12 @@ async def test_one_address_holds_a_few_challenges_and_takes_no_other_phone_s_pla
     phone = Phone(node)
     asked = [(await phone.call("GET", "/phone/challenge"))[1]["challenge"] for _ in range(phones.PER_ADDRESS + 2)]
     assert set(door.challenges) == {"elsewhere", *asked[-phones.PER_ADDRESS :]}  # the oldest of this address gave way
+
+
+async def test_the_challenges_open_at_once_are_bounded_whatever_the_addresses(home):
+    node, _ = home
+    door = node.agent.phones
+    later = time.monotonic() + 60
+    door.challenges = {f"from {n}": (f"10.0.{n // 256}.{n % 256}", later) for n in range(phones.OPEN)}
+    challenge = (await Phone(node).call("GET", "/phone/challenge"))[1]["challenge"]
+    assert len(door.challenges) == phones.OPEN and challenge in door.challenges and "from 0" not in door.challenges
