@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.6.2** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.6.3** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -91,9 +91,11 @@ devices:
 3. **Plan** which models it keeps ([How the plan is made](#how-the-plan-is-made)).
 4. **Download** the models of its share that it does not hold yet, one at a time. Each file is pinned to a
    repository revision and kept only if its sha256 matches the catalogue. An interrupted download goes on from
-   where it stopped. The file of a model the catalogue removed is deleted, and so is any file of `models/` not named
-   by a sha256. The file of a model the plan gives another device stays until the disk is needed for one of this
-   device's share, the largest first, unless a llama-server or a download holds it.
+   where it stopped. A day after a model is removed from the catalogue, every device deletes the files it wrote for
+   it, unless the model was added back; no other file of `models/` is touched. The file of a model the plan gives
+   another device stays until the disk is needed for this device's share: then the files of removed models go first,
+   then the largest, and a ready file only once another device holds that model ready, as it may be the network's
+   only copy. None goes while a llama-server or a download holds it, and a download that finds no room waits.
 5. **Serve.**
    - **Its own apps**, on `127.0.0.1` only.
    - **The other devices**, through its door, when its owner lets it lend ([Settings](#settings)). A request it took
@@ -276,7 +278,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.6.2/gramscii_network-0.6.2-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.6.3/gramscii_network-0.6.3-py3-none-any.whl
 gramscii-network --version
 ```
 
@@ -326,7 +328,7 @@ server. Where devices cannot find each other's announcements, `invite` prints th
 | `status` | Shows the devices, the plan and the models without room. When the device is not running, it shows what fits here alone. |
 | `search <words> [--limit n]` | Lists open GGUF repositories on Hugging Face, most downloaded first. |
 | `add <repository> [--file f] [--name n] [--context tokens] [--arg a]` | Adds a model to the network's catalogue, pinned to the repository's current revision and the file's sha256. |
-| `remove <name>` | Removes a model from the catalogue. Each device that holds its file deletes it. |
+| `remove <name>` | Removes a model from the catalogue. A day later each device that holds its file deletes it, unless the model was added back. |
 | `models` | Lists the catalogue, what fits on this device, and which devices hold each model. |
 | `download [names]` | Downloads now, with progress: the named models, or this device's share of the plan. |
 | `--version` | Prints the version. |
@@ -404,7 +406,7 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 | `browser.pem` | the phone door's certificate, signed with `phones.key` at each start for this computer's addresses |
 | `invitation.json` | the port of the open invitation, while `invite` runs, for phones to pair through the phone door |
 | `settings.toml` | the settings above |
-| `models/` | the model files, each named by its sha256, so two models share a file only when they are the same weights, with a `.sha256` mark once checked; a file of a removed model, or not named by a sha256, is deleted |
+| `models/` | the model files, each named by its sha256, so two models share a file only when they are the same weights, with a `.sha256` mark once checked; the files of a model removed a day ago are deleted, and no other file here is touched |
 | `logs/` | one llama-server log per model |
 
 ## Protocol
@@ -494,8 +496,9 @@ files with real sha256 digests. They cover:
 - a device that does not download, given only the models it has;
 - the owner's load without the device's own models, and how busy the accelerator is;
 - disk read as it is now, interrupted downloads that go on, a device away for a while;
-- model files deleted when the catalogue removes their model, kept while a download or a llama-server holds them,
-  and deleted largest first when the device's share needs the disk;
+- model files: only those this program wrote deleted, a day after their model is removed, and kept while a download,
+  a llama-server or a model with the same weights holds them; for the device's share, those of removed models
+  deleted first, then the largest, never the network's only ready copy, and a download without room waiting;
 - a view of the server of another shape, left aside by its member;
 - refusals logged once an hour and a bounded number of times for each device, the rest counted, lines cut;
 - a device whose work fails stops and says why;
@@ -506,7 +509,8 @@ The code, one file for each job, under `src/gramscii_network/`:
 | File | Job |
 |---|---|
 | `cli/` | the commands: `network.py` for the network and its devices, `models.py` for the models |
-| `agent.py` | the program every device runs: its state, the rounds that read the network, the downloads |
+| `agent.py` | the program every device runs: its state, the rounds that read the network, when it downloads |
+| `keeping.py` | the model files a device keeps: downloads, the server's copies for members, what it deletes and when |
 | `door.py` | the peer door, and which devices it answers |
 | `serving.py` | the gateway and lending: which device answers a request for a model |
 | `reports.py` | log lines for refusals that may repeat: each once an hour, a bounded number of each kind for each device, the rest counted |

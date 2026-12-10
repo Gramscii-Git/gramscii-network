@@ -14,12 +14,13 @@ import signal
 import time
 
 import psutil
-from aiohttp import ClientError, ClientResponseError, ClientSession, web
+from aiohttp import ClientSession, web
 
 from . import __version__, catalogue, hardware, identity, manifest, peers
-from .backend import Downloading, Files, Servers
+from .backend import Files, Servers
 from .discovery import SERVICE, Announcer, Seen, addresses
 from .door import Door
+from .keeping import Keeper
 from .peers import Peer
 from .phones import Phones
 from .placement import Device, Plan, plan
@@ -33,19 +34,6 @@ POLL = 5  # seconds between two rounds of reading the network
 MISSES = 3  # rounds without news after which a device counts as unreachable
 AWAY = 1800  # seconds a device that left keeps its place in the plan, so a short sleep moves no model file
 BUSY_LOAD = 70  # percent of the processor, or of the accelerator, the owner takes above which "when-free" stops lending
-RETRY = 600  # seconds before a failed download is tried again
-PREPARING = 30  # seconds before asking again for a file the server is still fetching
-
-
-def source(me: identity.Identity, model: catalogue.Model, client_ssl) -> tuple[str, dict]:
-    """Where this device downloads a model's file from: the server for a member, Hugging Face otherwise."""
-    if me.role != "member":
-        return model.url, {}
-    server = me.server
-    return (
-        f"https://{server['addresses'][0]}:{server['port']}/files/{model.sha256}",
-        {"ssl": client_ssl, "server_hostname": identity.hostname(server["device"])},
-    )
 
 
 class Agent:
@@ -70,12 +58,11 @@ class Agent:
         self.load = 0.0  # processor percent the owner's programs take, this device's llama-servers left out
         self.gpu_load = 0.0  # accelerator percent, as last read while no request of the network ran here
         self.plan = Plan({}, ())
-        self.waiting: dict[str, float] = {}  # model name -> when its download may be tried again
-        self.mirroring: set[str] = set()
         self.background: set[asyncio.Task] = set()
         self.client_ssl = me.context(server=False)
         self.session: ClientSession | None = None
         self.serving = Serving(self)
+        self.keeper = Keeper(self)
         self.door = Door(self)
         self.phones = Phones(self)
         self.announcer: Announcer | None = None
@@ -355,6 +342,9 @@ class Agent:
                     known[state["device"]] = Peer(Seen(state["device"], addresses, port), state)
             holds = {device: tuple(models) for device, models in view["plan"].items()}
             homeless = tuple(view["homeless"])
+            named = [*holds, *(name for models in holds.values() for name in models), *homeless]
+            if not all(isinstance(name, str) for name in named):
+                raise TypeError("a name in the plan")
             entries, admitted = list(view["catalogue"]), list(view["manifest"])
         except (KeyError, TypeError, AttributeError) as wrong:
             _unread.warn(f"the server's view is not read: {wrong!r} is missing or of another shape", server["device"])
@@ -375,52 +365,10 @@ class Agent:
                 self._server_round()
             else:
                 await self._mesh_round()
-            self.prune()
+            self.keeper.prune()
             await asyncio.sleep(POLL)
 
     # Model files.
-
-    def prune(self) -> None:
-        """Deletes the files of the models the catalogue removed."""
-        live = {model.sha256 for model in self.catalogue.models}
-        removed = {model.sha256 for model in self.catalogue.entries if model.removed}
-        for name in self.files.prune(live, removed):
-            log.info("deleted %s: no model of the catalogue has it", name)
-
-    def make_room(self, model: catalogue.Model) -> None:
-        """Deletes, largest first, the files and unfinished downloads of models outside this device's share that no
-        llama-server and no download holds, until the disk has room for the rest of `model` beside what always stays
-        free: the disk budget counts them as room."""
-        share = {self.catalogue.get(name) for name in self.plan.holds.get(self.me.device, ())}
-        needed = {item.sha256 for item in share if item} | {model.sha256}
-        needed |= {server.model.sha256 for server in self.servers.running.values()}
-        spare = {item.sha256: item for item in self.catalogue.models if item.sha256 not in needed}
-        rest = model.bytes - self.files.size(model)
-        for item in sorted(spare.values(), key=self.files.size, reverse=True):
-            if hardware.disk_free(self.files.root) - hardware.DISK_RESERVE >= rest:
-                return
-            if not self.files.size(item) or self.files.downloading(item):
-                continue
-            self.files.delete(item)
-            log.info("deleted the file of %s, which the plan gives another device, for %s", item.name, model.name)
-
-    async def download(self, model: catalogue.Model) -> None:
-        self.make_room(model)
-        url, options = source(self.me, model, self.client_ssl)
-        log.info("downloading %s (%.1f GB)", model.name, model.bytes / 1e9)
-        try:
-            await self.files.fetch(model, self.session, url, **options)
-            log.info("%s is ready", model.name)
-        except Downloading:
-            pass
-        except ClientResponseError as error:
-            wait = PREPARING if error.status == 503 else RETRY
-            self.waiting[model.name] = time.monotonic() + wait
-            if error.status != 503:
-                log.warning("download of %s failed, retrying in %d minutes: %s", model.name, wait // 60, error)
-        except (ClientError, TimeoutError, OSError, ValueError) as error:
-            self.waiting[model.name] = time.monotonic() + RETRY
-            log.warning("download of %s failed, retrying in %d minutes: %s", model.name, RETRY // 60, error)
 
     async def fetch(self) -> None:
         """Downloads, one at a time, the models the plan gives this device."""
@@ -430,17 +378,9 @@ class Agent:
                 continue
             for name in self.plan.holds.get(self.me.device, ()):
                 model = self.catalogue.get(name)
-                if model and not self.files.ready(model) and time.monotonic() >= self.waiting.get(name, 0):
-                    await self.download(model)
+                if model and not self.files.ready(model) and time.monotonic() >= self.keeper.waiting.get(name, 0):
+                    await self.keeper.download(model)
                     break
-
-    async def mirror(self, model: catalogue.Model) -> None:
-        """On the server: fetches a model file a member asked for and the plan did not give the server."""
-        self.mirroring.add(model.name)
-        try:
-            await self.download(model)
-        finally:
-            self.mirroring.discard(model.name)
 
     # Opening and closing.
 

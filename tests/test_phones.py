@@ -126,7 +126,7 @@ async def test_a_revoked_phone_loses_its_session_and_opens_no_other(home):
 
 async def test_a_phone_asks_the_network_s_models_and_reports_what_it_could_hold(home):
     node, tiny = home
-    await node.agent.download(tiny)
+    await node.agent.keeper.download(tiny)
     phone = Phone(node)
     await phone.pair()
     await phone.sign_in()

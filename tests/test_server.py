@@ -45,14 +45,14 @@ async def test_members_get_the_catalogue_and_the_plan_from_the_server(office):
 async def test_a_member_downloads_from_the_server_which_fetches_each_file_from_the_hub_once(office, fake_hub):
     server, (a, b), tiny = office
     await _round(server, [a, b])
-    await a.agent.download(tiny)
-    assert not a.files.ready(tiny) and a.agent.waiting["tiny"]  # the server answered "still fetching"
+    await a.agent.keeper.download(tiny)
+    assert not a.files.ready(tiny) and a.agent.keeper.waiting["tiny"]  # the server answered "still fetching"
     for task in list(server.agent.background):
         await task
     assert server.files.ready(tiny)
     for member in (a, b):
-        member.agent.waiting.clear()
-        await member.agent.download(tiny)
+        member.agent.keeper.waiting.clear()
+        await member.agent.keeper.download(tiny)
         assert member.files.ready(tiny)
     assert fake_hub == [tiny.file]
 
@@ -60,9 +60,9 @@ async def test_a_member_downloads_from_the_server_which_fetches_each_file_from_t
 async def test_requests_go_from_member_to_member(office):
     server, (a, b), tiny = office
     await _round(server, [a, b])
-    for task in [server.agent.mirror(tiny)]:
+    for task in [server.agent.keeper.mirror(tiny)]:
         await task
-    await b.agent.download(tiny)
+    await b.agent.keeper.download(tiny)
     await _round(server, [a, b])
     status, device, body = await a.ask("tiny")
     assert (status, device) == (200, "Mac B") and body["weights"] == f"{tiny.sha256}.gguf"
@@ -178,7 +178,9 @@ async def test_a_member_believes_no_device_of_another_protocol_in_the_server_s_v
     assert set(a.agent.peers) == {server.me.device}
 
 
-@pytest.mark.parametrize("wrong", [{"addresses": None}, {"port": "8470"}, {"catalogue": None}])
+@pytest.mark.parametrize(
+    "wrong", [{"addresses": None}, {"port": "8470"}, {"catalogue": None}, {"plan": {"a": [1]}}, {"homeless": [None]}]
+)
 async def test_a_member_reads_nothing_of_a_server_s_view_of_another_shape(office, monkeypatch, caplog, wrong):
     server, (a, b), _ = office
     await _round(server, [a, b])
@@ -187,7 +189,7 @@ async def test_a_member_reads_nothing_of_a_server_s_view_of_another_shape(office
 
     def broken() -> dict:
         view = whole()
-        if "catalogue" in wrong:
+        if set(wrong) & {"catalogue", "plan", "homeless"}:
             return {**view, **wrong}
         return {**view, "devices": [{**entry, **wrong} for entry in view["devices"]]}
 

@@ -13,7 +13,7 @@ from pathlib import Path
 import psutil
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
-from .catalogue import SHA256, Model
+from .catalogue import Model
 
 IDLE = 300  # seconds a model stays loaded without requests
 START = 300  # seconds a model may take to load
@@ -29,6 +29,9 @@ class Failed(Exception):
 
 class Downloading(Exception):
     """Another process on this device is downloading the same file."""
+
+
+WRITTEN = (".gguf", ".gguf.sha256", ".gguf.part", ".gguf.lock")  # what this program writes for a sha256
 
 
 class Files:
@@ -72,20 +75,18 @@ class Files:
         for path in (self.path(model), self.marker(model), self.partial(model)):
             path.unlink(missing_ok=True)
 
-    def prune(self, live: set[str], removed: set[str]) -> list[str]:
-        """Deletes the files of the sha256s in `removed` that are not in `live`, and every file not named by a
-        sha256, which this program does not read, but none that a download in progress holds; gives the names
-        deleted. A file of a sha256 the catalogue does not know stays: its entry may not have arrived yet."""
+    def prune(self, removed: set[str]) -> list[str]:
+        """Deletes what this program wrote for each sha256 in `removed`, its file, mark, unfinished download and lock,
+        unless a download holds it; gives the names deleted. No other file here is touched: it is not this program's."""
         deleted = []
-        for path in sorted(self.root.iterdir()):
-            stem = path.name.split(".", 1)[0]
-            named = SHA256.fullmatch(stem) is not None
-            if not path.is_file() or stem in live or (named and stem not in removed):
+        for sha256 in sorted(removed):
+            if _locked(self.root / f"{sha256}.gguf.lock"):
                 continue
-            if _locked(self.root / f"{stem}.gguf.lock"):
-                continue
-            path.unlink(missing_ok=True)
-            deleted.append(path.name)
+            for suffix in WRITTEN:
+                path = self.root / f"{sha256}{suffix}"
+                if path.is_file():
+                    path.unlink()
+                    deleted.append(path.name)
         return deleted
 
     def held(self, models: tuple[Model, ...]) -> int:

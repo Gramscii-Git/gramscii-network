@@ -43,8 +43,11 @@ VALUE = re.compile(r"[A-Za-z0-9._-]{1,32}")
 SKEW = datetime.timedelta(hours=1)  # how far ahead of this device's clock an entry may be dated
 
 
+MOMENT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+
 def now() -> str:
-    return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return datetime.datetime.now(datetime.UTC).strftime(MOMENT)
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,11 @@ class Model:
     flags: tuple[str, ...]
     changed: str  # when this entry was added or removed, UTC; earlier entries come first when memory is short
     removed: bool = False
+
+    @property
+    def moment(self) -> datetime.datetime:
+        """When this entry was added or removed."""
+        return datetime.datetime.strptime(self.changed, MOMENT).replace(tzinfo=datetime.UTC)
 
     @property
     def file(self) -> str:
@@ -85,8 +93,7 @@ class Model:
                 " per token are out of range"
             )
         _check_arguments(self.flags)
-        changed = datetime.datetime.strptime(self.changed, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=datetime.UTC)
-        if changed > datetime.datetime.now(datetime.UTC) + SKEW:
+        if self.moment > datetime.datetime.now(datetime.UTC) + SKEW:
             raise ValueError(f"{self.name} is dated {self.changed}, ahead of this device's clock")
 
 

@@ -4,7 +4,7 @@ import sys
 
 from aiohttp import ClientSession
 
-from .. import agent, catalogue, hub, identity
+from .. import catalogue, hub, identity, keeping
 from ..backend import Downloading, Files
 from ..placement import plan
 from .network import gb, here, running
@@ -44,7 +44,10 @@ def remove(args) -> None:
     root = identity.home()
     _editable(root)
     catalogue.save(root, catalogue.load(root).remove(args.name))
-    print(f"Removed {args.name} from the catalogue; each device that holds its file deletes it.")
+    print(
+        f"Removed {args.name} from the catalogue; a day later each device that holds its file deletes it,"
+        " unless it was added back."
+    )
 
 
 def list_models(args) -> None:
@@ -99,7 +102,7 @@ async def download(names: list[str]) -> None:
                 sys.stdout.flush()
 
             if me:
-                url, options = agent.source(me, model, me.context(server=False))
+                url, options = keeping.source(me, model, me.context(server=False))
             else:
                 url, options = model.url, {}
             try:

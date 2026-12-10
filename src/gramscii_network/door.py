@@ -109,8 +109,8 @@ class Door:
             return error(404, "the catalogue has no such file", "not_found")
         if agent.files.ready(model):
             return web.FileResponse(agent.files.path(model))
-        if model.name not in agent.mirroring:
-            agent.later(agent.mirror(model))
+        if model.name not in agent.keeper.mirroring:
+            agent.later(agent.keeper.mirror(model))
         return error(503, f"the server is still fetching {model.name}", "preparing")
 
     def app(self) -> web.Application:

@@ -3,6 +3,7 @@
 import asyncio
 import fcntl
 import ssl
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -11,7 +12,7 @@ import pytest
 from aiohttp import ClientConnectorError, ClientOSError, ClientSession, ServerDisconnectedError
 from conftest import WEIGHTS, Node, created, free_port, paired, tiny_model
 
-from gramscii_network import agent, catalogue, hardware, identity, manifest, peers, phones, reports
+from gramscii_network import agent, catalogue, hardware, identity, keeping, manifest, peers, phones, reports
 from gramscii_network.backend import Busy
 from gramscii_network.discovery import Seen
 from gramscii_network.hardware import GIB
@@ -35,7 +36,7 @@ async def mesh(tmp_path, fake_hub):
 
 async def test_a_device_without_the_model_gets_the_answer_from_the_one_that_holds_it(mesh, fake_hub):
     a, b, tiny = mesh
-    await b.agent.download(tiny)
+    await b.agent.keeper.download(tiny)
     assert fake_hub == [tiny.file] and b.files.ready(tiny)
     await a.agent._mesh_round()
     status, device, body = await a.ask("tiny")
@@ -46,16 +47,16 @@ async def test_a_device_without_the_model_gets_the_answer_from_the_one_that_hold
 
 async def test_a_device_with_the_model_answers_itself(mesh):
     a, b, tiny = mesh
-    await a.agent.download(tiny)
-    await b.agent.download(tiny)
+    await a.agent.keeper.download(tiny)
+    await b.agent.keeper.download(tiny)
     await a.agent._mesh_round()
     assert (await a.ask("tiny"))[:2] == (200, "Mac A")
 
 
 async def test_a_device_without_memory_for_its_own_model_now_asks_the_network(mesh, monkeypatch):
     a, b, tiny = mesh
-    await a.agent.download(tiny)
-    await b.agent.download(tiny)
+    await a.agent.keeper.download(tiny)
+    await b.agent.keeper.download(tiny)
     await a.agent._mesh_round()
 
     async def no_room(model):
@@ -76,7 +77,7 @@ async def test_a_device_that_declines_passes_the_request_to_the_next_one(tmp_pat
     try:
         for node in lenders:
             a.agent.seen(node.me.device, Seen(node.me.device, ("127.0.0.1",), node.port))
-            await node.agent.download(tiny)
+            await node.agent.keeper.download(tiny)
         await a.agent._mesh_round()
         asked_first = a.agent.serving._lenders(tiny)[0].seen.device
         declining = next(node for node in lenders if node.me.device == asked_first)
@@ -97,7 +98,7 @@ async def test_a_device_that_does_not_lend_is_not_asked(tmp_path, fake_hub):
     a, b = await Node(first, "Mac A").start(), await Node(second, "Mac B", lend="never").start()
     try:
         a.agent.seen(second.device, Seen(second.device, ("127.0.0.1",), b.port))
-        await b.agent.download(tiny)
+        await b.agent.keeper.download(tiny)
         await a.agent._mesh_round()
         status, _, body = await a.ask("tiny")
         assert status == 503 and "no free device" in body["error"]["message"]
@@ -118,7 +119,7 @@ async def test_the_disk_budget_stays_the_same_while_a_model_fills_the_disk(mesh)
     before = a.agent.device().disk
     a.files.partial(tiny).write_bytes(WEIGHTS[tiny.file][:100])  # a download under way
     assert a.agent.device().disk == before
-    await a.agent.download(tiny)
+    await a.agent.keeper.download(tiny)
     assert a.files.ready(tiny) and a.agent.device().disk == before
 
 
@@ -126,7 +127,7 @@ async def test_an_interrupted_download_goes_on_from_where_it_stopped(mesh, fake_
     a, _, tiny = mesh
     half = len(WEIGHTS[tiny.file]) // 2
     a.files.partial(tiny).write_bytes(WEIGHTS[tiny.file][:half])
-    await a.agent.download(tiny)
+    await a.agent.keeper.download(tiny)
     assert a.files.ready(tiny) and fake_hub == [f"{tiny.file} from {half}"]
 
 
@@ -311,10 +312,10 @@ async def test_a_model_that_does_not_load_here_or_on_a_lender_is_asked_of_the_ne
     a = await Node(first, "Mac A").start()
     lenders = [await Node(me, f"Mac {name}").start() for me, name in zip(others, "BC", strict=True)]
     try:
-        await a.agent.download(tiny)
+        await a.agent.keeper.download(tiny)
         for node in lenders:
             a.agent.seen(node.me.device, Seen(node.me.device, ("127.0.0.1",), node.port))
-            await node.agent.download(tiny)
+            await node.agent.keeper.download(tiny)
         await a.agent._mesh_round()
         asked_first = a.agent.serving._lenders(tiny)[0].seen.device
         failing = next(node for node in lenders if node.me.device == asked_first)
@@ -361,29 +362,35 @@ async def test_the_gateway_answers_no_page_of_another_site(mesh):
                 assert response.status == 403
 
 
-async def test_a_device_deletes_the_files_of_a_model_the_catalogue_removed(mesh):
+async def test_a_device_deletes_only_its_own_files_of_a_model_removed_a_day_ago(mesh, monkeypatch):
     a, _, tiny = mesh
-    await a.agent.download(tiny)
+    await a.agent.keeper.download(tiny)
     root = a.files.root
-    (root / "tiny-Q4_K_M.gguf").write_bytes(b"a file not named by a sha256")
-    unknown = root / f"{'e' * 64}.gguf"  # its entry may not have arrived yet
-    unknown.write_bytes(b"weights")
-    a.agent.prune()
-    assert a.files.ready(tiny) and unknown.exists() and not (root / "tiny-Q4_K_M.gguf").exists()
+    others = [root / "tiny-Q4_K_M.gguf", root / f"{tiny.sha256}.gguf.backup", root / f"{'e' * 64}.gguf"]
+    for path in others:  # the owner's files, and one of a model whose entry has not arrived yet
+        path.write_bytes(b"weights")
     a.agent.catalogue = a.agent.catalogue.remove("tiny")
+    a.agent.keeper.prune()
+    assert a.files.ready(tiny)  # removed a moment ago: it may be added back
+    monkeypatch.setattr(keeping, "GRACE", 0)
+    a.agent.catalogue = a.agent.catalogue.put(replace(tiny, name="twin"))
+    a.agent.keeper.prune()
+    assert a.files.ready(tiny)  # twin has the same weights
+    a.agent.catalogue = a.agent.catalogue.remove("twin")
     with (root / f"{tiny.sha256}.gguf.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # a download in progress
-        a.agent.prune()
+        a.agent.keeper.prune()
         assert a.files.ready(tiny)
-    a.agent.prune()
-    assert list(root.iterdir()) == [unknown]
+    a.agent.keeper.prune()
+    assert sorted(root.iterdir()) == sorted(others)
 
 
 async def test_a_device_deletes_the_file_of_a_model_removed_while_it_runs(mesh, monkeypatch):
     a, _, tiny = mesh
-    await a.agent.download(tiny)
+    await a.agent.keeper.download(tiny)
     catalogue.save(a.me.root, catalogue.load(a.me.root).remove("tiny"))  # as `remove` writes it
     monkeypatch.setattr(agent, "POLL", 0.01)
+    monkeypatch.setattr(keeping, "GRACE", 0)
     watching = asyncio.create_task(a.agent.watch())
     try:
         for _ in range(1000):
@@ -395,34 +402,47 @@ async def test_a_device_deletes_the_file_of_a_model_removed_while_it_runs(mesh, 
     assert not a.files.path(tiny).exists()
 
 
-async def test_a_device_makes_room_for_its_share_with_the_files_the_plan_gives_others(mesh, monkeypatch):
-    a, _, tiny = mesh
+async def test_a_device_makes_room_for_its_share_with_the_files_it_holds_for_nothing(mesh, monkeypatch):
+    a, b, tiny = mesh
     small = await tiny_model("small", "small-Q8_0.gguf")
     other = replace(small, name="other", sha256="e" * 64)
-    a.agent.catalogue = a.agent.catalogue.put(small).put(other)
-    await a.agent.download(small)
-    a.files.partial(other).write_bytes(b"half")  # a download the plan stopped
-    a.agent.plan = Plan({a.me.device: ("tiny",)}, ())  # small and other went to other devices
+    gone = replace(small, name="gone", sha256="d" * 64)
+    a.agent.catalogue = a.agent.catalogue.put(small).put(other).put(gone).remove("gone")
+    b.agent.catalogue = b.agent.catalogue.put(small)
+    await b.agent.keeper.download(small)  # Mac A does not know it yet
+    await a.agent.keeper.download(small)
+    a.files.partial(other).write_bytes(b"half done")  # a download the plan stopped
+    a.files.path(gone).write_bytes(b"go")  # the file of a removed model, the smallest
+    mine = Plan({a.me.device: ("tiny",)}, ())  # small and other went to other devices
+    a.agent.plan = mine
     room = {"free": 10 * GIB}
-    monkeypatch.setattr(hardware, "disk_free", lambda path: hardware.DISK_RESERVE + room["free"])
-    a.agent.make_room(tiny)
-    assert a.files.ready(small) and a.files.partial(other).exists()
-    room["free"] = 0
-    a.servers.running["small"] = SimpleNamespace(model=small)  # loaded: it stays
-    with (a.files.root / f"{other.sha256}.gguf.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)  # a download holds it: it stays
-        a.agent.make_room(tiny)
-        assert a.files.ready(small) and a.files.partial(other).exists()
-    a.agent.make_room(tiny)
-    assert a.files.ready(small) and not a.files.partial(other).exists()
-    del a.servers.running["small"]
-    a.files.partial(other).write_bytes(b"half")
 
-    def free(path) -> int:  # room for tiny once small's file is gone
-        return hardware.DISK_RESERVE + (0 if a.files.path(small).exists() else 10 * GIB)
+    def free(path) -> int:
+        return hardware.DISK_RESERVE + room["free"]
 
     monkeypatch.setattr(hardware, "disk_free", free)
-    await a.agent.download(tiny)  # the largest goes first, and is enough
+    assert a.agent.keeper.make_room(tiny)  # room enough: nothing goes
+    assert a.files.ready(small) and a.files.partial(other).exists() and a.files.path(gone).exists()
+    room["free"] = 0
+    monkeypatch.setattr(hardware, "disk_free", lambda path: free(path) + 10 * GIB * (not a.files.path(gone).exists()))
+    assert a.agent.keeper.make_room(tiny)  # a removed model's file goes first, though it is not the largest
+    assert not a.files.path(gone).exists() and a.files.ready(small) and a.files.partial(other).exists()
+    monkeypatch.setattr(hardware, "disk_free", free)
+    with (a.files.root / f"{other.sha256}.gguf.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # a download holds it: it stays
+        assert not a.agent.keeper.make_room(tiny) and a.files.partial(other).exists()
+    await a.agent.keeper.download(tiny)  # small's file is the network's only ready copy: it stays, and tiny waits
+    assert a.files.ready(small) and not a.files.partial(other).exists() and not a.files.ready(tiny)
+    assert a.agent.keeper.waiting["tiny"] > time.monotonic()
+    await a.agent._mesh_round()  # Mac A learns that Mac B holds small ready
+    a.agent.plan = mine
+    a.servers.running["small"] = SimpleNamespace(model=small)  # loaded here: it stays
+    assert not a.agent.keeper.make_room(tiny) and a.files.ready(small)
+    del a.servers.running["small"]
+    a.files.partial(other).write_bytes(b"half done")
+    monkeypatch.setattr(hardware, "disk_free", lambda path: free(path) + 10 * GIB * (not a.files.path(small).exists()))
+    a.agent.keeper.waiting.clear()
+    await a.agent.keeper.download(tiny)  # the largest goes first, and is enough
     assert a.files.ready(tiny) and a.files.partial(other).exists()
     assert not a.files.path(small).exists() and not a.files.marker(small).exists()
 
