@@ -149,3 +149,21 @@ async def test_a_member_believes_no_device_of_another_protocol_in_the_server_s_v
     monkeypatch.setattr(server.agent, "view", mixed)
     await a.agent._member_round()
     assert set(a.agent.peers) == {server.me.device}
+
+
+@pytest.mark.parametrize("wrong", [{"addresses": None}, {"port": "8470"}, {"catalogue": None}])
+async def test_a_member_reads_nothing_of_a_server_s_view_of_another_shape(office, monkeypatch, caplog, wrong):
+    server, (a, b), _ = office
+    await _round(server, [a, b])
+    before = dict(a.agent.peers)
+    whole = server.agent.view
+
+    def broken() -> dict:
+        view = whole()
+        if "catalogue" in wrong:
+            return {**view, **wrong}
+        return {**view, "devices": [{**entry, **wrong} for entry in view["devices"]]}
+
+    monkeypatch.setattr(server.agent, "view", broken)
+    await a.agent._member_round()
+    assert a.agent.peers == before and "the server's view is not read" in caplog.text

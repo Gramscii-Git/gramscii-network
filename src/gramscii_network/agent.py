@@ -23,9 +23,11 @@ from .door import Door
 from .peers import Peer
 from .phones import Phones
 from .placement import Device, Plan, plan
+from .reports import Once
 from .serving import Serving
 
 log = logging.getLogger("gramscii-network")
+_unread = Once("views of the server not read")
 
 POLL = 5  # seconds between two rounds of reading the network
 MISSES = 3  # rounds without news after which a device counts as unreachable
@@ -343,19 +345,23 @@ class Agent:
                     peer.state = None
             return
         try:
-            listed = [(peers.believed(server["device"], entry["state"]), entry) for entry in view["devices"]]
+            known = {}
+            for entry in view["devices"]:
+                state = peers.believed(server["device"], entry["state"])
+                if state and state["device"] != self.me.device:
+                    addresses, port = tuple(entry["addresses"]), entry["port"]
+                    if not all(isinstance(address, str) for address in addresses) or not isinstance(port, int):
+                        raise TypeError(f"the address of {state['device']}")
+                    known[state["device"]] = Peer(Seen(state["device"], addresses, port), state)
             holds = {device: tuple(models) for device, models in view["plan"].items()}
             homeless = tuple(view["homeless"])
-            self._keep(catalogue.imported(view["catalogue"]))
-            self._take_manifest(view["manifest"])
+            entries, admitted = list(view["catalogue"]), list(view["manifest"])
         except (KeyError, TypeError, AttributeError) as wrong:
-            log.warning("the server's view is not read: %r is missing or of another shape", wrong)
+            _unread.warn(f"the server's view is not read: {wrong!r} is missing or of another shape")
             return
-        self.peers = {
-            state["device"]: Peer(Seen(state["device"], tuple(entry["addresses"]), entry["port"]), state)
-            for state, entry in listed
-            if state and state["device"] != self.me.device and self._admitted(state["device"])
-        }
+        self._keep(catalogue.imported(entries))
+        self._take_manifest(admitted)
+        self.peers = {device: peer for device, peer in known.items() if self._admitted(device)}
         self._take(Plan(holds, homeless))
 
     async def watch(self) -> None:
@@ -369,11 +375,37 @@ class Agent:
                 self._server_round()
             else:
                 await self._mesh_round()
+            self.prune()
             await asyncio.sleep(POLL)
 
     # Model files.
 
+    def prune(self) -> None:
+        """Deletes the files of the models the catalogue removed."""
+        live = {model.sha256 for model in self.catalogue.models}
+        removed = {model.sha256 for model in self.catalogue.entries if model.removed}
+        for name in self.files.prune(live, removed):
+            log.info("deleted %s: no model of the catalogue has it", name)
+
+    def make_room(self, model: catalogue.Model) -> None:
+        """Deletes, largest first, the files and unfinished downloads of models outside this device's share that no
+        llama-server and no download holds, until the disk has room for the rest of `model` beside what always stays
+        free: the disk budget counts them as room."""
+        share = {self.catalogue.get(name) for name in self.plan.holds.get(self.me.device, ())}
+        needed = {item.sha256 for item in share if item} | {model.sha256}
+        needed |= {server.model.sha256 for server in self.servers.running.values()}
+        spare = {item.sha256: item for item in self.catalogue.models if item.sha256 not in needed}
+        rest = model.bytes - self.files.size(model)
+        for item in sorted(spare.values(), key=self.files.size, reverse=True):
+            if hardware.disk_free(self.files.root) - hardware.DISK_RESERVE >= rest:
+                return
+            if not self.files.size(item) or self.files.downloading(item):
+                continue
+            self.files.delete(item)
+            log.info("deleted the file of %s, which the plan gives another device, for %s", item.name, model.name)
+
     async def download(self, model: catalogue.Model) -> None:
+        self.make_room(model)
         url, options = source(self.me, model, self.client_ssl)
         log.info("downloading %s (%.1f GB)", model.name, model.bytes / 1e9)
         try:

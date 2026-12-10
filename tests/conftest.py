@@ -11,7 +11,7 @@ import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 
-from gramscii_network import catalogue, hardware, hub, identity, manifest
+from gramscii_network import catalogue, hardware, hub, identity, manifest, reports
 from gramscii_network.agent import Agent
 from gramscii_network.backend import Files, Servers
 from gramscii_network.hardware import GIB, Hardware
@@ -125,6 +125,16 @@ async def fake_hub(monkeypatch):
 async def tiny_model(name: str, file: str) -> catalogue.Model:
     async with ClientSession() as session:
         return await hub.resolve(session, "example/tiny-GGUF", file, name, 2048, ())
+
+
+@pytest.fixture(autouse=True)
+def nothing_reported_yet():
+    """Each test starts with no refusal logged: the modules' own records of what they logged are emptied."""
+    for name, module in list(sys.modules.items()):
+        if name.startswith("gramscii_network"):
+            for value in vars(module).values():
+                if isinstance(value, reports.Once):
+                    value.seen.clear()
 
 
 @pytest.fixture(autouse=True)

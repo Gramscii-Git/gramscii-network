@@ -44,7 +44,7 @@ def remove(args) -> None:
     root = identity.home()
     _editable(root)
     catalogue.save(root, catalogue.load(root).remove(args.name))
-    print(f"Removed {args.name} from the catalogue; its file stays on the devices that hold it.")
+    print(f"Removed {args.name} from the catalogue; each device that holds its file deletes it.")
 
 
 def list_models(args) -> None:

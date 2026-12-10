@@ -13,7 +13,6 @@ import datetime
 import fcntl
 import hashlib
 import json
-import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -26,8 +25,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import identity
-
-log = logging.getLogger("gramscii-network")
+from .reports import Once
 
 KINDS = ("computer", "phone")
 MOMENT = "%Y-%m-%dT%H:%M:%S.%fZ"  # UTC, as entries record when a device was admitted or revoked
@@ -124,7 +122,7 @@ def _rank(entry: Entry) -> tuple:
     return entry.revoked is not None, entry.revoked or "", entry.signature
 
 
-_refused: set[str] = set()  # refusals already reported, so a peer's bad entry is logged once
+_refused = Once("refused manifest entries")
 
 
 def verified(network_pem: bytes, entries: list[dict]) -> Manifest:
@@ -148,10 +146,7 @@ def verified(network_pem: bytes, entries: list[dict]) -> Manifest:
             kept.append(entry)
         except (TypeError, ValueError, InvalidSignature, x509.ExtensionNotFound) as refusal:
             device = item.get("device") if isinstance(item, dict) else None
-            report = f"manifest entry for {device} refused: {str(refusal) or type(refusal).__name__}"
-            if report not in _refused:
-                _refused.add(report)
-                log.warning(report)
+            _refused.warn(f"manifest entry for {device} refused: {str(refusal) or type(refusal).__name__}")
     return merge(Manifest(tuple(kept)))
 
 

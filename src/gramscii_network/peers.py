@@ -3,7 +3,6 @@ checked before the plan or the gateway reads it, which devices answer now, and t
 devices that stay when one is revoked in a network without a server."""
 
 import asyncio
-import logging
 import time
 from dataclasses import dataclass, field
 
@@ -12,8 +11,7 @@ from aiohttp import ClientError, ClientSession, ClientTimeout
 from . import identity, manifest
 from .discovery import Seen
 from .placement import RANK
-
-log = logging.getLogger("gramscii-network")
+from .reports import Once
 
 # The shape of what devices tell each other. A device of another protocol is neither believed nor counted on: the
 # older one is to be updated.
@@ -35,7 +33,8 @@ FIELDS = {
     "lending": bool,
     "active": int,
 }
-_reported: set[str] = set()  # refusals already logged, so a device that keeps refusing is reported once
+_unbelieved = Once("states not believed")
+_refusals = Once("refusals by other devices")
 
 
 def checked(state) -> dict:
@@ -63,10 +62,7 @@ def believed(device: str, state) -> dict | None:
     try:
         return checked(state)
     except ValueError as wrong:
-        report = f"device {device} is not believed: {wrong}"
-        if report not in _reported:
-            _reported.add(report)
-            log.warning(report)
+        _unbelieved.warn(f"device {device} is not believed: {wrong}")
         return None
 
 
@@ -98,10 +94,7 @@ async def call(session: ClientSession, client_ssl, seen: Seen, method: str, path
                     said = (await response.json())["error"]["message"]
                 except (ClientError, ValueError, KeyError, TypeError):
                     said = response.reason
-                report = f"device {seen.device} refused {method} {path}: {said}"
-                if report not in _reported:
-                    _reported.add(report)
-                    log.warning(report)
+                _refusals.warn(f"device {seen.device} refused {method} {path}: {said}")
                 return None
         except (ClientError, TimeoutError, OSError):
             continue

@@ -13,7 +13,7 @@ from pathlib import Path
 import psutil
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
-from .catalogue import Model
+from .catalogue import SHA256, Model
 
 IDLE = 300  # seconds a model stays loaded without requests
 START = 300  # seconds a model may take to load
@@ -42,9 +42,12 @@ class Files:
     def path(self, model: Model) -> Path:
         return self.root / f"{model.sha256}.gguf"
 
+    def marker(self, model: Model) -> Path:
+        """Written once the file's sha256 is checked."""
+        return self.root / f"{model.sha256}.gguf.sha256"
+
     def ready(self, model: Model) -> bool:
-        path = self.path(model)
-        marker = path.with_name(path.name + ".sha256")
+        path, marker = self.path(model), self.marker(model)
         return (
             path.exists()
             and path.stat().st_size == model.bytes
@@ -55,6 +58,35 @@ class Files:
     def partial(self, model: Model) -> Path:
         """Where the file is written while it downloads."""
         return self.root / f"{model.sha256}.gguf.part"
+
+    def size(self, model: Model) -> int:
+        """Bytes the model's file, or its unfinished download, takes here."""
+        return sum(path.stat().st_size for path in (self.path(model), self.partial(model)) if path.exists())
+
+    def downloading(self, model: Model) -> bool:
+        return _locked(self.root / f"{model.sha256}.gguf.lock")
+
+    def delete(self, model: Model) -> None:
+        """Deletes the model's file, its mark and its unfinished download. A llama-server that loaded the file keeps
+        reading it until it stops."""
+        for path in (self.path(model), self.marker(model), self.partial(model)):
+            path.unlink(missing_ok=True)
+
+    def prune(self, live: set[str], removed: set[str]) -> list[str]:
+        """Deletes the files of the sha256s in `removed` that are not in `live`, and every file not named by a
+        sha256, which this program does not read, but none that a download in progress holds; gives the names
+        deleted. A file of a sha256 the catalogue does not know stays: its entry may not have arrived yet."""
+        deleted = []
+        for path in sorted(self.root.iterdir()):
+            stem = path.name.split(".", 1)[0]
+            named = SHA256.fullmatch(stem) is not None
+            if not path.is_file() or stem in live or (named and stem not in removed):
+                continue
+            if _locked(self.root / f"{stem}.gguf.lock"):
+                continue
+            path.unlink(missing_ok=True)
+            deleted.append(path.name)
+        return deleted
 
     def held(self, models: tuple[Model, ...]) -> int:
         """Bytes the catalogue's files take on this device, the downloaded part of an unfinished one included."""
@@ -105,7 +137,20 @@ class Files:
                 partial.unlink()
                 raise ValueError(f"{model.file}: sha256 {digest.hexdigest()} is not the catalogue's {model.sha256}")
             partial.replace(path)
-            path.with_name(path.name + ".sha256").write_text(model.sha256 + "\n")
+            self.marker(model).write_text(model.sha256 + "\n")
+
+
+def _locked(lock: Path) -> bool:
+    """Whether a download holds `lock` now."""
+    if not lock.exists():
+        return False
+    with lock.open("a") as held:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(held, fcntl.LOCK_UN)
+        return False
 
 
 def _hashed(partial: Path) -> tuple["hashlib._Hash", int]:

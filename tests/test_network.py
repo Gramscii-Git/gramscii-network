@@ -1,17 +1,21 @@
 """A network without a server: real agents on loopback, TLS between them, the stand-in llama-server."""
 
 import asyncio
+import fcntl
 import ssl
+from dataclasses import replace
+from types import SimpleNamespace
 
 import psutil
 import pytest
 from aiohttp import ClientConnectorError, ClientOSError, ClientSession, ServerDisconnectedError
 from conftest import WEIGHTS, Node, created, free_port, paired, tiny_model
 
-from gramscii_network import agent, catalogue, hardware, identity, manifest, peers, phones
+from gramscii_network import agent, catalogue, hardware, identity, manifest, peers, phones, reports
 from gramscii_network.backend import Busy
 from gramscii_network.discovery import Seen
 from gramscii_network.hardware import GIB
+from gramscii_network.placement import Plan
 
 
 @pytest.fixture
@@ -346,3 +350,82 @@ async def test_the_gateway_answers_no_page_of_another_site(mesh):
         for headers in ({"Origin": "https://somewhere.example"}, {"Origin": "null"}, {"Host": "rebound.example"}):
             async with session.get(url, headers=headers) as response:
                 assert response.status == 403
+
+
+async def test_a_device_deletes_the_files_of_a_model_the_catalogue_removed(mesh):
+    a, _, tiny = mesh
+    await a.agent.download(tiny)
+    root = a.files.root
+    (root / "tiny-Q4_K_M.gguf").write_bytes(b"a file not named by a sha256")
+    unknown = root / f"{'e' * 64}.gguf"  # its entry may not have arrived yet
+    unknown.write_bytes(b"weights")
+    a.agent.prune()
+    assert a.files.ready(tiny) and unknown.exists() and not (root / "tiny-Q4_K_M.gguf").exists()
+    a.agent.catalogue = a.agent.catalogue.remove("tiny")
+    with (root / f"{tiny.sha256}.gguf.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # a download in progress
+        a.agent.prune()
+        assert a.files.ready(tiny)
+    a.agent.prune()
+    assert list(root.iterdir()) == [unknown]
+
+
+async def test_a_device_deletes_the_file_of_a_model_removed_while_it_runs(mesh, monkeypatch):
+    a, _, tiny = mesh
+    await a.agent.download(tiny)
+    catalogue.save(a.me.root, catalogue.load(a.me.root).remove("tiny"))  # as `remove` writes it
+    monkeypatch.setattr(agent, "POLL", 0.01)
+    watching = asyncio.create_task(a.agent.watch())
+    try:
+        for _ in range(1000):
+            if not a.files.path(tiny).exists():
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        watching.cancel()
+    assert not a.files.path(tiny).exists()
+
+
+async def test_a_device_makes_room_for_its_share_with_the_files_the_plan_gives_others(mesh, monkeypatch):
+    a, _, tiny = mesh
+    small = await tiny_model("small", "small-Q8_0.gguf")
+    other = replace(small, name="other", sha256="e" * 64)
+    a.agent.catalogue = a.agent.catalogue.put(small).put(other)
+    await a.agent.download(small)
+    a.files.partial(other).write_bytes(b"half")  # a download the plan stopped
+    a.agent.plan = Plan({a.me.device: ("tiny",)}, ())  # small and other went to other devices
+    room = {"free": 10 * GIB}
+    monkeypatch.setattr(hardware, "disk_free", lambda path: hardware.DISK_RESERVE + room["free"])
+    a.agent.make_room(tiny)
+    assert a.files.ready(small) and a.files.partial(other).exists()
+    room["free"] = 0
+    a.servers.running["small"] = SimpleNamespace(model=small)  # loaded: it stays
+    with (a.files.root / f"{other.sha256}.gguf.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # a download holds it: it stays
+        a.agent.make_room(tiny)
+        assert a.files.ready(small) and a.files.partial(other).exists()
+    a.agent.make_room(tiny)
+    assert a.files.ready(small) and not a.files.partial(other).exists()
+    del a.servers.running["small"]
+    a.files.partial(other).write_bytes(b"half")
+
+    def free(path) -> int:  # room for tiny once small's file is gone
+        return hardware.DISK_RESERVE + (0 if a.files.path(small).exists() else 10 * GIB)
+
+    monkeypatch.setattr(hardware, "disk_free", free)
+    await a.agent.download(tiny)  # the largest goes first, and is enough
+    assert a.files.ready(tiny) and a.files.partial(other).exists()
+    assert not a.files.path(small).exists() and not a.files.marker(small).exists()
+
+
+async def test_the_gateway_logs_a_bounded_number_of_refused_pages(mesh, monkeypatch, caplog):
+    a, _, _ = mesh
+    monkeypatch.setattr(reports, "LIMIT", 3)
+    async with ClientSession() as session:
+        for index in range(10):  # a page that changes its host name at every request
+            headers = {"Host": f"rebound-{index}.example"}
+            async with session.get(f"http://127.0.0.1:{a.gateway.port}/v1/models", headers=headers) as response:
+                assert response.status == 403
+    assert caplog.text.count("the gateway refused a page") == 3
+    assert caplog.text.count("3 pages refused by the gateway logged: the next ones are not") == 1
+    assert len(a.agent.serving.foreign.seen) == 4

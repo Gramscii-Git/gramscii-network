@@ -5,16 +5,15 @@ every device ends with the same catalogue; with a server, the server's copy is t
 import datetime
 import hashlib
 import json
-import logging
 import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+from .reports import Once
+
 MIB = 1 << 20
 GIB = 1 << 30
 HUB = "https://huggingface.co"  # where every model of a catalogue comes from
-
-log = logging.getLogger("gramscii-network")
 
 # A catalogue travels between devices, so an entry may reach only its own model file: a name that stays a plain file
 # name, a file pinned in a repository of the hub, and llama-server arguments that name no file or path.
@@ -161,7 +160,7 @@ def merge(*catalogues: Catalogue) -> Catalogue:
     return Catalogue(tuple(latest[name] for name in sorted(latest)))
 
 
-_refused: set[str] = set()  # entries already reported, so a peer's bad entry is logged once
+_refused = Once("refused catalogue entries")
 
 
 def imported(entries: list[dict]) -> Catalogue:
@@ -170,11 +169,10 @@ def imported(entries: list[dict]) -> Catalogue:
     for entry in entries:
         try:
             models.append(_model(entry))
-        except (KeyError, TypeError, ValueError) as refusal:
-            report = f"catalogue entry refused: {refusal}"
-            if report not in _refused:
-                _refused.add(report)
-                log.warning(report)
+        except KeyError as missing:
+            _refused.warn(f"catalogue entry {entry.get('name')!r} refused: it has no {missing}")
+        except (TypeError, ValueError) as refusal:
+            _refused.warn(f"catalogue entry refused: {refusal}")
     return Catalogue(tuple(sorted(models, key=lambda model: model.name)))
 
 

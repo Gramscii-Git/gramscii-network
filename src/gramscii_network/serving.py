@@ -15,6 +15,7 @@ from . import catalogue, identity
 from .backend import Busy, Failed
 from .peers import Peer
 from .placement import RANK
+from .reports import Once
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -45,7 +46,7 @@ def _refusal(body: bytes) -> str | None:
 class Serving:
     def __init__(self, agent: "Agent"):
         self.agent = agent
-        self.foreign: set[str] = set()  # pages already reported as refused by the gateway
+        self.foreign = Once("pages refused by the gateway")
 
     @web.middleware
     async def local(self, request: web.Request, handler) -> web.StreamResponse:
@@ -54,9 +55,7 @@ class Serving:
         origin = request.headers.get("Origin")
         if request.url.host not in LOCAL or (origin is not None and urlsplit(origin).hostname not in LOCAL):
             page = f"{origin or 'no origin'} as {request.host}"
-            if page not in self.foreign:
-                self.foreign.add(page)
-                log.warning("the gateway refused a page of %s: it answers only this device's apps", page)
+            self.foreign.warn(f"the gateway refused a page of {page}: it answers only this device's apps")
             return error(403, "the gateway answers only this device's apps", "forbidden")
         return await handler(request)
 
