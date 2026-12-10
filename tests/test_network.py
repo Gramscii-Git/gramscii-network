@@ -6,7 +6,7 @@ import ssl
 import psutil
 import pytest
 from aiohttp import ClientConnectorError, ClientOSError, ClientSession, ServerDisconnectedError
-from conftest import WEIGHTS, Node, created, free_port, joined_before_manifests, paired, signed_long_ago, tiny_model
+from conftest import WEIGHTS, Node, created, free_port, paired, tiny_model
 
 from gramscii_network import agent, catalogue, hardware, identity, manifest, peers, phones
 from gramscii_network.backend import Busy
@@ -292,38 +292,3 @@ async def test_revoking_a_device_without_a_server_hands_a_new_key_to_the_devices
     finally:
         for node in nodes:
             await node.close()
-
-
-async def test_a_network_made_before_manifests_declares_its_devices_without_pairing_again(tmp_path, monkeypatch):
-    with signed_long_ago(monkeypatch):
-        first = identity.create(tmp_path / "a", "home", server=False)
-        second = joined_before_manifests(tmp_path / "b", first, None)
-    assert manifest.load(first.root).entries == () == manifest.load(second.root).entries
-    for me, name in ((first, "Mac A"), (second, "Mac B")):
-        manifest.settle(me, name)  # what `start` does first
-    a, b = await Node(first, "Mac A").start(), await Node(second, "Mac B").start()
-    try:
-        a.agent.seen(second.device, Seen(second.device, ("127.0.0.1",), b.port))
-        b.agent.seen(first.device, Seen(first.device, ("127.0.0.1",), a.port))
-        for _ in range(2):
-            await a.agent._mesh_round()
-            await b.agent._mesh_round()
-        for node in (a, b):
-            held = manifest.load(node.me.root)
-            assert {(entry.device, entry.name) for entry in held.admitted} == {
-                (first.device, "Mac A"),
-                (second.device, "Mac B"),
-            }
-        assert a.agent.peers[second.device].state and b.agent.peers[first.device].state
-        # A certificate the network's key signs after the manifest exists, and never declared, stays refused.
-        late = joined_before_manifests(tmp_path / "late", first, None)
-        async with ClientSession() as session:
-            async with session.get(
-                f"https://127.0.0.1:{b.port}/state",
-                ssl=late.context(server=False),
-                server_hostname=identity.hostname(second.device),
-            ) as response:
-                assert response.status == 403
-    finally:
-        await a.close()
-        await b.close()

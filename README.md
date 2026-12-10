@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.4.0** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.4.1** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -198,11 +198,6 @@ The manifest is the list of the devices the network admits. Every device holds a
 | a signature | by the network's key, so any device may pass on an entry and none can forge one |
 
 - **Pairing declares.** The device that invites adds the new device to the manifest and hands it the manifest.
-- **A network made before manifests** (version 0.1) gets one without pairing again. A certificate the network's key
-  signed before the manifest's first admission comes from a pairing its owner confirmed then:
-  - a device that holds the network's key declares itself when it starts;
-  - the server declares each member when it registers;
-  - until then, the doors answer such a device.
 
   A certificate signed after the first admission and never declared stays refused.
 - **Copies merge.** Without a server, devices exchange their copies, and a revocation outlasts the admission it
@@ -258,8 +253,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-gh release download v0.4.0 -R Gramscii-Git/gramscii-network -p '*.whl'
-uv tool install ./gramscii_network-0.4.0-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.4.1/gramscii_network-0.4.1-py3-none-any.whl
 gramscii-network --version
 ```
 

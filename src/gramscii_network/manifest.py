@@ -3,11 +3,6 @@ certificate it was given, and every device revoked since. Each entry is signed w
 may pass on entries it did not sign and no device without that key can forge one. A device's door answers only the
 devices the manifest admits, each with the certificate it declares.
 
-A network made before manifests existed (gramscii-network 0.1) gets one without pairing again: a certificate the
-network's key signed before the manifest's first admission comes from a pairing its owner confirmed then. A device
-that holds the network's key declares itself when it starts, the server declares each member when it registers, and
-until then the doors answer such a device. A certificate signed later and never declared stays refused.
-
 Revoking a device takes it out of the network. With a server, only the server holds the network's key, so marking
 the device revoked is enough. Without a server every device holds that key, the revoked one too: the device that
 revokes makes a new network key and hands it, over TLS, to every device that stays; a device that cannot be reached
@@ -94,17 +89,6 @@ class Manifest:
         that is the certificate it declared."""
         entry = self.get(device)
         return entry is not None and entry.revoked is None and certificate in (None, entry.fingerprint)
-
-    def adoptable(self, device: str, certificate: x509.Certificate) -> bool:
-        """Whether `device` is unknown here and its certificate was signed before the first admission: a device
-        paired before the network had a manifest, not declared yet."""
-        if self.get(device) is not None:
-            return False
-        if not self.entries:
-            return True
-        first = datetime.datetime.strptime(min(entry.admitted for entry in self.entries), MOMENT)
-        signed_at = certificate.not_valid_before_utc + identity.BACKDATE
-        return signed_at + datetime.timedelta(seconds=1) <= first.replace(tzinfo=datetime.UTC)
 
     @property
     def admitted(self) -> tuple[Entry, ...]:
@@ -225,21 +209,15 @@ def declare(me: identity.Identity, device: str, name: str, kind: str, certificat
     return entry
 
 
-def settle(me: identity.Identity, name: str) -> Manifest:
-    """This device's manifest before it starts or invites. A device paired before its network had a manifest
-    declares itself when it holds the network's key; a member waits for the server, which declares it when it
-    registers. A device revoked, or never declared since, may only pair again."""
-    certificate = x509.load_pem_x509_certificate((me.root / "device.pem").read_bytes())
+def own(me: identity.Identity) -> Manifest:
+    """This device's manifest before it starts or invites: a device revoked, or never declared, may only pair
+    again."""
     held = load(me.root)
     entry = held.get(me.device)
-    if entry is not None and entry.revoked is not None:
-        raise ValueError("this device was revoked from the network: it can only pair again")
-    if entry is None and not held.adoptable(me.device, certificate):
+    if entry is None:
         raise ValueError("the manifest does not declare this device: it can only pair again")
-    if entry is None and me.invites:
-        declare(me, me.device, name, "computer", identity.pem(certificate))
-        log.info("this device, paired before the network had a manifest, is now declared in it")
-        held = load(me.root)
+    if entry.revoked is not None:
+        raise ValueError("this device was revoked from the network: it can only pair again")
     return held
 
 

@@ -2,7 +2,7 @@
 
 import pytest
 from aiohttp import ClientSession
-from conftest import Node, created, joined_before_manifests, paired, signed_long_ago, tiny_model
+from conftest import Node, created, paired, tiny_model
 
 from gramscii_network import catalogue, cli, identity, manifest, peers
 from gramscii_network.discovery import Seen
@@ -119,30 +119,3 @@ async def test_a_revoked_member_is_refused_by_the_server_and_by_the_other_member
         await peers.call(b.agent.session, b.agent.client_ssl, at_server, "POST", "/register", json=registration) is None
     )
     assert await peers.call(b.agent.session, b.agent.client_ssl, at_a, "GET", "/state") is None
-
-
-async def test_a_network_with_a_server_made_before_manifests_declares_each_member_when_it_registers(
-    tmp_path, monkeypatch
-):
-    with signed_long_ago(monkeypatch):
-        server_identity = identity.create(tmp_path / "s", "office", server=True)
-    manifest.settle(server_identity, "Server")
-    server = await Node(server_identity, "Server", lend="never").start()
-    address = {"device": server_identity.device, "addresses": ["127.0.0.1"], "port": server.port}
-    members = []
-    try:
-        for name in ("Mac A", "Mac B"):
-            with signed_long_ago(monkeypatch):
-                me = joined_before_manifests(tmp_path / name.replace(" ", ""), server_identity, dict(address))
-            assert not manifest.settle(me, name).entries  # a member waits for the server to declare it
-            members.append(await Node(me, name).start())
-        a, b = members
-        await _round(server, members)
-        for node in (server, a, b):
-            held = manifest.load(node.me.root)
-            assert {entry.device for entry in held.admitted} == {server.me.device, a.me.device, b.me.device}
-        assert manifest.load(server.me.root).get(a.me.device).name == "Mac A"
-        assert a.agent.peers[b.me.device].state["name"] == "Mac B"
-    finally:
-        for node in (server, *members):
-            await node.close()

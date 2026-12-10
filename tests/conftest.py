@@ -1,12 +1,10 @@
 """What the tests share: a stand-in for Hugging Face serving tiny model files, a stand-in for llama-server, and
 devices built from the real agent on loopback."""
 
-import datetime
 import hashlib
 import socket
 import sys
 import textwrap
-from contextlib import contextmanager
 
 import pytest
 from aiohttp import ClientSession, web
@@ -148,20 +146,6 @@ class Node:
                 f"http://127.0.0.1:{self.gateway.port}/v1/embeddings", json={"model": model, "input": "ciao"}
             ) as response:
                 return response.status, response.headers.get("X-Gramscii-Network-Device"), await response.json()
-
-
-@contextmanager
-def signed_long_ago(monkeypatch):
-    """Certificates signed two hours ago, as a network made before manifests (gramscii-network 0.1) holds them."""
-    with monkeypatch.context() as patch:
-        patch.setattr(identity, "BACKDATE", datetime.timedelta(hours=2))
-        yield
-
-
-def joined_before_manifests(root, first: identity.Identity, server: dict | None) -> identity.Identity:
-    """A device paired the way gramscii-network 0.1 paired it: a certificate, and no manifest."""
-    key, public = identity.device_key()
-    return identity.join(root, first.bundle(public, server, "computer"), key)
 
 
 def created(root, network: str, server: bool = False) -> identity.Identity:

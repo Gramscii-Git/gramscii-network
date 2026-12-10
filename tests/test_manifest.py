@@ -3,7 +3,7 @@
 from dataclasses import asdict
 
 import pytest
-from conftest import created, joined_before_manifests, paired, signed_long_ago
+from conftest import created, paired
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
@@ -79,24 +79,17 @@ def test_a_new_key_installs_only_on_the_device_it_was_made_for(tmp_path):
     assert manifest.verified((tmp_path / "c" / "network.pem").read_bytes(), held.export()).entries == ()
 
 
-def test_only_a_device_paired_before_the_manifest_is_declared_later(tmp_path, monkeypatch):
-    with signed_long_ago(monkeypatch):
-        first = identity.create(tmp_path / "a", "home", server=False)
-        old = joined_before_manifests(tmp_path / "b", first, None)
-    held = manifest.settle(first, "Mac A")
-    assert held.admits(first.device, _fingerprint(tmp_path / "a"))
-    certificate = x509.load_pem_x509_certificate((tmp_path / "b" / "device.pem").read_bytes())
-    assert held.adoptable(old.device, certificate) and not held.adoptable(first.device, certificate)
-    # Signed after the manifest's first admission and never declared: the network does not take it in.
-    new = joined_before_manifests(tmp_path / "c", first, None)
-    late = x509.load_pem_x509_certificate((tmp_path / "c" / "device.pem").read_bytes())
-    assert not held.adoptable(new.device, late)
-    manifest.receive(new.root, held.export())
+def test_a_device_the_manifest_does_not_declare_or_revoked_may_only_pair_again(tmp_path):
+    first = created(tmp_path / "a", "home")
+    second = paired(tmp_path / "b", first, None)
+    assert manifest.own(first).admits(first.device, _fingerprint(tmp_path / "a"))
+    # A certificate the network's key signed outside a pairing, so never declared.
+    key, public = identity.device_key()
+    undeclared = identity.join(tmp_path / "c", first.bundle(public, None, "computer"), key)
+    manifest.receive(undeclared.root, manifest.load(first.root).export())
     with pytest.raises(ValueError, match="does not declare this device"):
-        manifest.settle(new, "Mac C")
-    manifest.settle(old, "Mac B")
-    manifest.receive(first.root, manifest.load(old.root).export())
-    manifest.revoke(first, old.device)
-    manifest.receive(old.root, manifest.load(first.root).export())
+        manifest.own(undeclared)
+    manifest.revoke(first, second.device)
+    manifest.receive(second.root, manifest.load(first.root).export())
     with pytest.raises(ValueError, match="was revoked"):
-        manifest.settle(old, "Mac B")
+        manifest.own(second)

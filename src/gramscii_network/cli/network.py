@@ -50,9 +50,9 @@ def _when(moment: str) -> str:
 
 
 def settled(me: identity.Identity) -> manifest.Manifest:
-    """This device's manifest, declaring this device first when it was paired before the network had one."""
+    """This device's manifest, refused when it does not admit this device."""
     try:
-        return manifest.settle(me, hardware.machine_name())
+        return manifest.own(me)
     except ValueError as refusal:
         raise SystemExit(f"{str(refusal).capitalize()}.") from None
 
@@ -175,8 +175,6 @@ def devices(args) -> None:
     online = {device["device"] for device in [*network["devices"], *network["phones"]]} if network else set()
     revoked = len(held.entries) - len(held.admitted)
     print(f"Network {me.network!r}: {len(held.admitted)} devices admitted, {revoked} revoked")
-    if not held.entries:
-        print("This network was made before manifests: each device is declared when it starts.")
     for entry in held.entries:
         notes = ["this device" if entry.device == me.device else ""]
         if entry.revoked is None:

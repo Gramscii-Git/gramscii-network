@@ -274,7 +274,7 @@ class Agent:
                 if peer.misses >= MISSES:
                     peer.state = None
                 continue
-            if state.get("manifest") != self.manifest.digest:  # a device older than manifests gives none
+            if state["manifest"] != self.manifest.digest:
                 entries = await self._call(peer.seen, "GET", "/manifest")
                 if entries is not None:
                     self._take_manifest(entries)
@@ -435,7 +435,7 @@ async def run(root) -> None:
     agent = Agent(me, settings, machine, files, servers)
     agent.session = ClientSession()
     try:
-        agent.manifest = manifest.settle(me, machine.name)
+        agent.manifest = manifest.own(me)
     except ValueError as refusal:
         raise SystemExit(f"{str(refusal).capitalize()}.") from None
     gateway = await _site(agent.serving.app(), "127.0.0.1", settings.gateway_port)
