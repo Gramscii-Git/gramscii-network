@@ -258,7 +258,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-gh release download v0.4.0 -R Gramscii-Git/gramscii-network -p '*.whl'   # the repository is private for now
+gh release download v0.4.0 -R Gramscii-Git/gramscii-network -p '*.whl'
 uv tool install ./gramscii_network-0.4.0-py3-none-any.whl
 gramscii-network --version
 ```
