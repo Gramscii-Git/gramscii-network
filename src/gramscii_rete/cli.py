@@ -41,7 +41,7 @@ async def _invite() -> None:
     async def confirm(digits: str) -> bool:
         print(f"\nThe new device shows a code. This device's code is: {digits}")
         answer = await asyncio.to_thread(input, "Are the two codes the same? [y/N] ")
-        return answer.strip().lower() in ("y", "yes", "s", "si", "sì")
+        return answer.strip().lower() in ("y", "yes")
 
     invitation = pairing.Invitation(me.bundle(), confirm)
     runner = web.AppRunner(invitation.app(), access_log=None)

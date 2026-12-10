@@ -1,77 +1,74 @@
 # gramscii-rete
 
-I computer di una casa, di uno studio o di un'azienda mettono in comune i loro modelli di AI locali, sul wifi
-privato. Ogni dispositivo capisce da solo quali modelli può tenere, e la rete decide chi tiene cosa: chi non ha un
-modello lo chiede a chi ce l'ha ed è libero. Non serve un server, e i dati non escono dalla rete.
+The computers of a home, a studio or a company pool their local AI models over the private wifi. Each device works
+out on its own which models it can hold, and the network decides who keeps what: a device without a model asks one
+that has it and is free. No server is needed, and the data never leaves the network.
 
-## Come funziona
+## How it works
 
-1. **Cosa può starci.** All'avvio il programma misura il dispositivo: memoria, acceleratore (Apple Silicon o
-   NVIDIA) e disco libero. Al proprietario lascia sempre almeno 6 GB, o un quarto della memoria, più 10 GB di
-   disco.
-2. **Chi tiene cosa.** Ogni dispositivo legge gli altri e calcola lo stesso piano dagli stessi dati, quindi non c'è
-   bisogno di un capo. Prima ogni modello del catalogo, dal più importante, trova casa nel dispositivo più piccolo
-   dove sta: così i posti grandi restano liberi per i modelli grandi. Poi ogni dispositivo riempie lo spazio che
-   avanza con copie dei modelli piccoli, che così rispondono subito a chi li chiede.
-3. **Scarica da solo** i modelli che il piano gli assegna, controllando ognuno con la sua impronta sha256.
-4. **Risponde alle app.** Qualsiasi app sul dispositivo chiede un modello a `http://127.0.0.1:8471/v1`, nel formato
-   che usano quasi tutte le app di AI. Se il dispositivo ha il modello risponde lui, altrimenti la richiesta va a un
-   dispositivo libero che ce l'ha. L'intestazione `X-Gramscii-Rete-Device` dice chi ha risposto.
-5. **Presta solo quando è libero.** Un modello si carica alla prima richiesta e si scarica dalla memoria dopo 5
-   minuti senza richieste. Con `lend = "when-free"` il dispositivo smette di prestare quando il proprietario lo
-   sta usando a fondo.
+1. **What fits.** At start the program measures the device: memory, accelerator (Apple Silicon or NVIDIA) and free
+   disk. It always leaves the owner at least 6 GB, or a quarter of the memory, plus 10 GB of disk.
+2. **Who keeps what.** Every device reads the others and computes the same plan from the same facts, so nobody is
+   in charge. First every model in the catalogue, most important first, gets a home on the smallest device it fits
+   on: the large rooms stay free for the large models. Then every device fills what room is left with copies of
+   the small models, so they answer at once on the device that asks for them.
+3. **Downloads on its own** the models the plan gives it, each checked against its sha256.
+4. **Answers apps.** Any app on the device asks for a model at `http://127.0.0.1:8471/v1`, in the format almost
+   every AI app uses. If the device holds the model it answers itself, otherwise the request goes to a free device
+   that holds it. The `X-Gramscii-Rete-Device` header says who answered.
+5. **Lends only when free.** A model loads on its first request and leaves memory after 5 minutes without one.
+   With `lend = "when-free"` the device stops lending while its owner is using it heavily.
 
-## Sicurezza
+## Security
 
-- **Sul wifi** un dispositivo annuncia solo a quale rete appartiene. Modelli e hardware si chiedono solo
-  attraverso una connessione cifrata.
-- **Tra i dispositivi** si parla solo in TLS, e tutti e due i lati devono mostrare un certificato firmato dalla
-  chiave della rete. Chi è sullo stesso wifi senza essere stato abbinato non legge niente e non chiede niente.
-- **L'abbinamento** funziona come col Bluetooth: i due schermi mostrano lo stesso codice di 6 cifre e il
-  proprietario del dispositivo già in rete conferma. La chiave della rete viaggia solo dopo la conferma, cifrata.
-  Un invito vale per un solo dispositivo e scade dopo 3 minuti.
-- **Ogni dispositivo abbinato può invitarne altri.** Per togliere un dispositivo dalla rete, oggi bisogna creare una
-  rete nuova.
+- **On the wifi** a device announces only which network it belongs to. Models and hardware are asked only over an
+  encrypted connection.
+- **Between devices** everything goes over TLS, and both sides must show a certificate signed by the network's key.
+  Someone on the same wifi who was never paired reads nothing and asks nothing.
+- **Pairing** works as with Bluetooth: both screens show the same six-digit code and the owner of the device
+  already in the network confirms. The network's key travels only after the confirmation, encrypted. An invitation
+  admits one device and expires after 3 minutes.
+- **Every paired device can invite others.** Removing a device from the network takes a new network for now.
 
-## Uso
+## Use
 
-Serve [llama.cpp](https://github.com/ggml-org/llama.cpp) (`brew install llama.cpp` sul Mac) e
+It needs [llama.cpp](https://github.com/ggml-org/llama.cpp) (`brew install llama.cpp` on a Mac) and
 [uv](https://docs.astral.sh/uv/).
 
 ```bash
-uv run gramscii-rete status       # cosa può tenere questo dispositivo, o cosa tiene la rete
-uv run gramscii-rete create casa  # sul primo dispositivo: crea la rete "casa"
-uv run gramscii-rete invite       # su un dispositivo della rete: apre un invito per 3 minuti
-uv run gramscii-rete join         # sul dispositivo nuovo: trova l'invito, mostra il codice, entra
-uv run gramscii-rete start        # su ogni dispositivo: entra in rete, scarica i suoi modelli, risponde
+uv run gramscii-rete status       # what this device can hold, or what the network holds
+uv run gramscii-rete create home  # on the first device: creates the network "home"
+uv run gramscii-rete invite       # on a device of the network: opens an invitation for 3 minutes
+uv run gramscii-rete join         # on the new device: finds the invitation, shows the code, joins
+uv run gramscii-rete start        # on every device: joins the network, downloads its models, answers
 ```
 
-Le impostazioni stanno in `~/.gramscii-rete/settings.toml`:
+Settings live in `~/.gramscii-rete/settings.toml`:
 
-- `lend`: `when-free`, `always` o `never`;
-- `download`: `false` per non scaricare niente;
-- `max_memory_gb`: un tetto alla memoria per i modelli;
-- `peer_port`, `gateway_port`: le porte.
+- `lend`: `when-free`, `always` or `never`;
+- `download`: `false` to download nothing;
+- `max_memory_gb`: a ceiling on the memory for models;
+- `peer_port`, `gateway_port`: the ports.
 
-## Il catalogo
+## The catalogue
 
-`src/gramscii_rete/catalogue.toml` elenca i modelli, dal più importante, ognuno fissato a una revisione e a
-un'impronta sha256. Tutti i dispositivi della rete devono avere lo stesso catalogo: un dispositivo con un catalogo
-diverso resta raggiungibile, ma non entra nel piano.
+`src/gramscii_rete/catalogue.toml` lists the models, most important first, each pinned to a revision and a sha256.
+Every device of a network must run the same catalogue: a device with another one stays reachable but is left out
+of the plan.
 
-## Cosa manca
+## Not there yet
 
-- **Telefoni.** Un'app per iPhone e Android che parli lo stesso protocollo (annuncio, TLS, `/state`, `/v1`), per
-  usare i modelli della rete e prestare i propri. Oggi un telefono non entra in rete.
-- **Versione con server.** Un dispositivo che tiene i dati in un posto solo e distribuisce i modelli, per le reti
-  aziendali dove i dispositivi non si vedono tra loro.
-- **Togliere un dispositivo** senza rifare la rete.
+- **Phones.** An iPhone and Android app speaking the same protocol (announcement, TLS, `/state`, `/v1`), to use the
+  network's models and lend its own. Today a phone does not join.
+- **The version with a server.** One device keeps the data in one place and hands out the models, for company
+  networks where devices cannot see each other.
+- **Removing a device** without making a new network.
 
-## Prove
+## Tests
 
 ```bash
 uv run pytest -q
 ```
 
-Le prove avviano davvero due dispositivi sul computer, con un finto llama-server, e controllano il passaggio delle
-richieste, la cifratura, il rifiuto di chi non è nella rete, l'abbinamento e il piano.
+The tests really start two devices on the computer, with a stand-in for llama-server, and check how requests are
+passed on, the encryption, the refusal of anyone outside the network, pairing and the plan.
