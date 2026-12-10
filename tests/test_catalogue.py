@@ -34,3 +34,33 @@ async def test_copies_merge_to_the_same_catalogue_whatever_the_order(fake_hub, t
 
 def test_a_new_network_starts_with_an_empty_catalogue(tmp_path):
     assert catalogue.load(tmp_path).models == ()
+
+
+def _entry(**changes) -> dict:
+    entry = {
+        "name": "tiny",
+        "url": f"{catalogue.HUB}/example/tiny-GGUF/resolve/{'a' * 40}/tiny-Q4_K_M.gguf",
+        "sha256": "b" * 64,
+        "bytes": 3900,
+        "context": 2048,
+        "flags": [],
+        "changed": catalogue.now(),
+        "removed": False,
+    }
+    return {**entry, **changes}
+
+
+def test_an_entry_from_another_device_reaches_nothing_but_its_own_model_file():
+    refused = [
+        _entry(name="../../.ssh/authorized_keys"),
+        _entry(url=f"http://192.168.0.1/example/tiny-GGUF/resolve/{'a' * 40}/tiny-Q4_K_M.gguf"),
+        _entry(url=f"{catalogue.HUB}/example/tiny-GGUF/resolve/{'a' * 40}/../../escape.gguf"),
+        _entry(url=f"{catalogue.HUB}/example/tiny-GGUF/resolve/{'a' * 40}/tiny.bin"),
+        _entry(sha256="not a digest"),
+        _entry(flags=["--log-file", "/Users/someone/.zshrc"]),
+        _entry(flags=["--pooling", "../mean"]),
+        _entry(changed="9999-01-01T00:00:00.000000Z"),
+    ]
+    assert catalogue.imported(refused).entries == ()
+    allowed = _entry(name="embedding", flags=["--embedding", "--pooling", "mean", "-fa=on"])
+    assert [model.name for model in catalogue.imported([allowed, *refused]).models] == ["embedding"]

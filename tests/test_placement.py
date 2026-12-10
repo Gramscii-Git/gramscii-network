@@ -1,6 +1,6 @@
 import random
 
-from gramscii_network.catalogue import Model
+from gramscii_network.catalogue import HUB, Model
 from gramscii_network.hardware import GIB, Hardware, disk_budget, memory_budget
 from gramscii_network.placement import Device, plan
 
@@ -10,7 +10,7 @@ def _models(*sizes_gb: float) -> tuple[Model, ...]:
     return tuple(
         Model(
             f"m{index}",
-            f"https://example/m{index}.gguf",
+            f"{HUB}/example/models-GGUF/resolve/{'a' * 40}/m{index}.gguf",
             "0" * 64,
             int(size * GIB),
             4096,

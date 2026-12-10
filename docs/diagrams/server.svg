@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="414" viewBox="0 0 820 414" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>A network with a server: members register with the server, which fetches each model file once; requests go device to device</title>
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+  </defs>
+  <style>
+    .card { fill: #ffffff; stroke: #d0d7de; }
+    .group { fill: #f6f8fa; stroke: #d0d7de; }
+    .box { fill: #ffffff; stroke: #57606a; stroke-width: 1.5; }
+    .outside { fill: #ffffff; stroke: #57606a; stroke-width: 1.5; stroke-dasharray: 6 4; }
+    .name { font-size: 15px; font-weight: 600; fill: #1f2328; text-anchor: middle; }
+    .sub { font-size: 13px; fill: #57606a; text-anchor: middle; }
+    .group-name { font-size: 13px; font-weight: 600; fill: #57606a; }
+    .line { stroke: #57606a; stroke-width: 1.5; fill: none; }
+    .dashed { stroke-dasharray: 6 4; }
+    .label { font-size: 13px; fill: #1f2328; text-anchor: middle; }
+  </style>
+  <rect class="card" x="0.5" y="0.5" width="819" height="413" rx="12"/>
+
+  <rect class="group" x="24" y="24" width="560" height="366" rx="10"/>
+  <text class="group-name" x="40" y="48">Private network with a server</text>
+
+  <rect class="box" x="184" y="64" width="240" height="64" rx="8"/>
+  <text class="name" x="304" y="91">Server</text>
+  <text class="sub" x="304" y="113">plan, catalogue, model files</text>
+
+  <rect class="box" x="64" y="256" width="180" height="48" rx="8"/>
+  <text class="name" x="154" y="285">Device A</text>
+  <rect class="box" x="364" y="256" width="180" height="48" rx="8"/>
+  <text class="name" x="454" y="285">Device B</text>
+
+  <line class="line" x1="166" y1="254" x2="250" y2="130" marker-start="url(#head)" marker-end="url(#head)"/>
+  <line class="line" x1="442" y1="254" x2="358" y2="130" marker-start="url(#head)" marker-end="url(#head)"/>
+  <line class="line" x1="246" y1="280" x2="362" y2="280" marker-start="url(#head)" marker-end="url(#head)"/>
+  <text class="label" x="304" y="271">requests</text>
+  <text class="label" x="304" y="300">TLS 1.3</text>
+
+  <text class="label" x="304" y="344">Members register every 5 seconds; the server answers</text>
+  <text class="label" x="304" y="364">with the devices, the plan, the catalogue and the model files.</text>
+
+  <rect class="outside" x="630" y="68" width="170" height="56" rx="8"/>
+  <text class="name" x="715" y="101">Hugging Face</text>
+  <line class="line dashed" x1="426" y1="96" x2="628" y2="96" marker-end="url(#head)"/>
+  <text class="label" x="527" y="87">each file once</text>
+</svg>

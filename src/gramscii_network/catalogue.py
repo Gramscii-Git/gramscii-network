@@ -5,10 +5,43 @@ every device ends with the same catalogue; with a server, the server's copy is t
 import datetime
 import hashlib
 import json
+import logging
+import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 MIB = 1 << 20
+GIB = 1 << 30
+HUB = "https://huggingface.co"  # where every model of a catalogue comes from
+
+log = logging.getLogger("gramscii-network")
+
+# A catalogue travels between devices, so an entry may reach only its own model file: a name that stays a plain file
+# name, a file pinned in a repository of the hub, and llama-server arguments that name no file or path.
+NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_PART = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+SHA256 = re.compile(r"[0-9a-f]{64}")
+SWITCHES = frozenset({"--embedding", "--embeddings", "--reranking", "--rerank", "--jinja", "--no-webui"})
+SETTINGS = frozenset(
+    {
+        "--pooling",
+        "-fa",
+        "--flash-attn",
+        "-ctk",
+        "--cache-type-k",
+        "-ctv",
+        "--cache-type-v",
+        "-np",
+        "--parallel",
+        "-b",
+        "--batch-size",
+        "-ub",
+        "--ubatch-size",
+        "--reasoning-format",
+    }
+)
+VALUE = re.compile(r"[A-Za-z0-9._-]{1,32}")
+SKEW = datetime.timedelta(hours=1)  # how far ahead of this device's clock an entry may be dated
 
 
 def now() -> str:
@@ -34,6 +67,37 @@ class Model:
     def memory(self) -> int:
         """Memory the model needs while loaded: its weights, the cache of its context and llama.cpp's buffers."""
         return self.bytes * 6 // 5 + 512 * MIB
+
+    def __post_init__(self) -> None:
+        if not NAME.fullmatch(self.name):
+            raise ValueError(f"{self.name!r} is not a model name: lowercase letters, digits, '.', '_' and '-'")
+        url = re.fullmatch(
+            re.escape(HUB) + rf"/{_PART}/{_PART}/resolve/[0-9a-f]{{40}}/(?:{_PART}/)*{_PART}\.gguf", self.url
+        )
+        if url is None:
+            raise ValueError(f"{self.url!r} is not a GGUF file pinned to a revision of {HUB}")
+        if not SHA256.fullmatch(self.sha256):
+            raise ValueError(f"{self.sha256!r} is not a sha256 digest")
+        if not (0 < self.bytes <= 1024 * GIB and 0 < self.context <= 1 << 20):
+            raise ValueError(f"{self.name}: {self.bytes} bytes and {self.context} tokens of context are out of range")
+        _check_arguments(self.flags)
+        changed = datetime.datetime.strptime(self.changed, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=datetime.UTC)
+        if changed > datetime.datetime.now(datetime.UTC) + SKEW:
+            raise ValueError(f"{self.name} is dated {self.changed}, ahead of this device's clock")
+
+
+def _check_arguments(flags: tuple[str, ...]) -> None:
+    rest = list(flags)
+    while rest:
+        flag, has_value, value = rest.pop(0).partition("=")
+        if flag in SWITCHES and not has_value:
+            continue
+        if flag in SETTINGS:
+            if not has_value and rest:
+                value = rest.pop(0)
+            if VALUE.fullmatch(value):
+                continue
+        raise ValueError(f"the llama-server argument {flag!r} is not one a shared catalogue may carry")
 
 
 def _model(entry: dict) -> Model:
@@ -91,8 +155,21 @@ def merge(*catalogues: Catalogue) -> Catalogue:
     return Catalogue(tuple(latest[name] for name in sorted(latest)))
 
 
+_refused: set[str] = set()  # entries already reported, so a peer's bad entry is logged once
+
+
 def imported(entries: list[dict]) -> Catalogue:
-    return Catalogue(tuple(sorted((_model(entry) for entry in entries), key=lambda model: model.name)))
+    """Entries as another device or catalogue.json gives them; an entry that breaks the rules above is left out."""
+    models = []
+    for entry in entries:
+        try:
+            models.append(_model(entry))
+        except (KeyError, TypeError, ValueError) as refusal:
+            report = f"catalogue entry refused: {refusal}"
+            if report not in _refused:
+                _refused.add(report)
+                log.warning(report)
+    return Catalogue(tuple(sorted(models, key=lambda model: model.name)))
 
 
 def load(root: Path) -> Catalogue:

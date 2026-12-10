@@ -121,3 +121,11 @@ async def test_the_door_refuses_a_client_without_the_network_certificate(mesh, t
             with pytest.raises((ClientConnectorError, ClientOSError, ServerDisconnectedError)):
                 async with session.get(f"https://127.0.0.1:{b.door.port}/state", ssl=context) as response:
                     await response.read()
+
+
+async def test_a_device_that_speaks_for_another_is_not_believed(mesh, monkeypatch):
+    a, b, _ = mesh
+    monkeypatch.setattr(b.agent, "state", lambda: {**type(b.agent).state(b.agent), "device": "someone-else"})
+    await a.agent._mesh_round()
+    assert a.agent.peers[b.me.device].state is None
+    assert set(a.agent.plan.holds) <= {a.me.device}

@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.1.0** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.1.1** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -38,13 +38,7 @@ Not every computer can hold every model. A laptop with 16 GB runs a small model,
 large one, an old desktop runs none. Instead of buying a large machine for everyone, the network lends what each
 machine has to spare, as peer to peer file sharing once did with files.
 
-```mermaid
-flowchart LR
-    app["An app on the laptop"] -->|"asks for gemma-4-26b"| gw["Laptop gateway<br/>127.0.0.1:8471"]
-    gw -->|"the laptop does not hold it"| door["Workstation door<br/>TLS, port 8470"]
-    door --> llama["llama-server<br/>on the workstation"]
-    llama -->|"answer"| app
-```
+![An app on the laptop asks for a model the laptop does not hold; the workstation that holds it answers](docs/diagrams/idea.svg)
 
 The app never knows where the model ran. The gateway answers from its own device when it can, otherwise from a free
 device that holds the model, and says which one in the `X-Gramscii-Network-Device` header.
@@ -65,44 +59,16 @@ A network is created in one of two kinds, and keeps it.
 
 **Without a server**, no device is in charge:
 
-```mermaid
-flowchart TB
-    subgraph wifi["Private network, no server"]
-        A["Device A"] <-->|"state, catalogue, requests<br/>(TLS)"| B["Device B"]
-        B <--> C["Device C"]
-        A <--> C
-    end
-    A -.->|"model files"| HF[("Hugging Face")]
-    B -.-> HF
-    C -.-> HF
-```
+![A network without a server: every device talks to every other over TLS and downloads its model files from Hugging Face](docs/diagrams/mesh.svg)
 
 **With a server**, the server holds the list of devices, the plan and the files; requests still go straight between
 devices:
 
-```mermaid
-flowchart TB
-    subgraph lan["Private network with a server"]
-        S["Server<br/>plan, catalogue, model files"]
-        A["Device A"] -->|"register every 5 s"| S
-        B["Device B"] -->|"register every 5 s"| S
-        S -->|"devices, plan, catalogue"| A
-        S -->|"devices, plan, catalogue"| B
-        A <-->|"requests (TLS)"| B
-    end
-    S -.->|"each file once"| HF[("Hugging Face")]
-```
+![A network with a server: members register with the server, which fetches each model file once; requests go device to device](docs/diagrams/server.svg)
 
 ## What every device does
 
-```mermaid
-flowchart LR
-    M["1. Measure<br/>memory, accelerator, disk"] --> D["2. Find<br/>the other devices"]
-    D --> P["3. Plan<br/>who keeps what"]
-    P --> F["4. Download<br/>its share, checked by sha256"]
-    F --> S["5. Serve<br/>its apps and the network"]
-    S -->|"every 5 seconds"| D
-```
+![What every device does: measure, find the other devices, plan, download its share, serve; then again every 5 seconds](docs/diagrams/cycle.svg)
 
 1. **Measure.** The device reads its memory, its accelerator and its free disk, and works out what it may give to
    models:
@@ -165,20 +131,27 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
 - **The network's key.** Without a server every device holds it, so any device can invite. With a server only the
   server holds it, so no member can pass for the server.
 - **The gateway** listens on `127.0.0.1` only: other machines reach a device only through its TLS door.
+- **Each device speaks only for itself.** What a device says of itself, and its registration with a server, are
+  believed only for the device its certificate names.
+- **A shared catalogue reaches only model files.** An entry that comes from another device is kept only if:
+  - its name is a plain file name;
+  - its file is a GGUF pinned to a revision on Hugging Face, with its sha256;
+  - its date is not ahead of this device's clock by more than an hour;
+  - its llama-server arguments name no file or path ([Choosing models](#choosing-models) lists them).
+
+**What the network does not protect yet:**
+
+- **There is no list of admitted devices.** A device's certificate is valid for ten years and cannot be revoked:
+  a lost laptop stays in the network until a new network is made.
+- **Without a server, every device can admit others,** because every device holds the network's key.
+- **What a device says of its memory and disk is believed.** A device that overstates them is given more models,
+  and the requests for them.
+- **The device that answers a request reads it.** Every device of the network must be trusted with the requests
+  sent to the models it holds.
 
 **Pairing** works as Bluetooth numeric comparison:
 
-```mermaid
-sequenceDiagram
-    participant N as New device (join)
-    participant I as Device in the network (invite)
-    N->>I: commitment: hash of its exchange key, a nonce and the public key to certify
-    I->>N: its exchange key (X25519)
-    N->>I: its exchange key, the nonce, the public key to certify
-    Note over N,I: both derive the same secret and show the same six digits
-    I->>I: its owner confirms the digits match
-    I->>N: certificate for the new device (and the network's key, without a server), encrypted with the secret
-```
+![Pairing: the new device commits to its keys, both devices show the same six digits, the owner confirms, the certificate arrives encrypted](docs/diagrams/pairing.svg)
 
 - **No device in the middle can win.** The new device commits to its key before it sees the other's. A device in
   the middle can therefore neither pick keys that make the digits match, nor swap the key to certify.
@@ -256,6 +229,11 @@ The catalogue starts **empty**: the network serves only the models its owners ad
 - **`--name`** is the name apps ask for. By default it is the file's name.
 - **`--context`** sets the tokens of context: 8192 by default.
 - **`--arg`** passes a llama-server argument, once per argument. An embedding model needs `--arg=--embedding`.
+  Because the catalogue travels between devices, only arguments that name no file are accepted:
+  - on their own: `--embedding`, `--embeddings`, `--reranking`, `--rerank`, `--jinja`, `--no-webui`;
+  - with a plain value (letters, digits, `.`, `_`, `-`): `--pooling`, `-fa`/`--flash-attn`,
+    `-ctk`/`--cache-type-k`, `-ctv`/`--cache-type-v`, `-np`/`--parallel`, `-b`/`--batch-size`,
+    `-ub`/`--ubatch-size`, `--reasoning-format`.
 - **One file per model:** models split over several files are not supported yet.
 
 ```bash
@@ -336,7 +314,7 @@ order of the exchanges.
 ## Not in this release
 
 - **Phones and browsers.** A phone does not join yet.
-- **Removing one device** without making a new network.
+- **A list of admitted devices**, and removing one device without making a new network.
 - **Models split over several files.**
 - **Windows.**
 - **Measured speed.** The plan weighs memory, disk and the kind of accelerator, not measured speed.

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="210" viewBox="0 0 880 210" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>What every device does: measure, find the other devices, plan, download its share, serve; then again every 5 seconds</title>
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+  </defs>
+  <style>
+    .card { fill: #ffffff; stroke: #d0d7de; }
+    .box { fill: #f6f8fa; stroke: #57606a; stroke-width: 1.5; }
+    .name { font-size: 15px; font-weight: 600; fill: #1f2328; text-anchor: middle; }
+    .sub { font-size: 13px; fill: #57606a; text-anchor: middle; }
+    .line { stroke: #57606a; stroke-width: 1.5; fill: none; }
+    .label { font-size: 13px; fill: #1f2328; text-anchor: middle; }
+  </style>
+  <rect class="card" x="0.5" y="0.5" width="879" height="209" rx="12"/>
+
+  <rect class="box" x="24" y="40" width="148" height="84" rx="8"/>
+  <text class="name" x="98" y="70">1. Measure</text>
+  <text class="sub" x="98" y="92">memory, accelerator</text>
+  <text class="sub" x="98" y="110">and disk</text>
+
+  <rect class="box" x="196" y="40" width="148" height="84" rx="8"/>
+  <text class="name" x="270" y="76">2. Find</text>
+  <text class="sub" x="270" y="98">the other devices</text>
+
+  <rect class="box" x="368" y="40" width="148" height="84" rx="8"/>
+  <text class="name" x="442" y="76">3. Plan</text>
+  <text class="sub" x="442" y="98">who keeps what</text>
+
+  <rect class="box" x="540" y="40" width="148" height="84" rx="8"/>
+  <text class="name" x="614" y="70">4. Download</text>
+  <text class="sub" x="614" y="92">its share, checked</text>
+  <text class="sub" x="614" y="110">by sha256</text>
+
+  <rect class="box" x="712" y="40" width="148" height="84" rx="8"/>
+  <text class="name" x="786" y="70">5. Serve</text>
+  <text class="sub" x="786" y="92">its apps and</text>
+  <text class="sub" x="786" y="110">the network</text>
+
+  <line class="line" x1="172" y1="82" x2="194" y2="82" marker-end="url(#head)"/>
+  <line class="line" x1="344" y1="82" x2="366" y2="82" marker-end="url(#head)"/>
+  <line class="line" x1="516" y1="82" x2="538" y2="82" marker-end="url(#head)"/>
+  <line class="line" x1="688" y1="82" x2="710" y2="82" marker-end="url(#head)"/>
+
+  <path class="line" d="M786,124 V160 H270 V126" marker-end="url(#head)"/>
+  <text class="label" x="528" y="184">every 5 seconds</text>
+</svg>

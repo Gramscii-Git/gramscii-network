@@ -71,7 +71,7 @@ async def fake_hub(monkeypatch):
     app.router.add_get("/{owner}/{name}/resolve/{revision}/{file}", resolve)
     server = TestServer(app, host="127.0.0.1")
     await server.start_server()
-    monkeypatch.setattr(hub, "HUB", f"http://127.0.0.1:{server.port}")
+    monkeypatch.setattr(catalogue, "HUB", f"http://127.0.0.1:{server.port}")
     yield downloads
     await server.close()
 

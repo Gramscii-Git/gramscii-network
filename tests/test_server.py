@@ -1,6 +1,7 @@
 """A network with a server: the real server agent and two members on loopback."""
 
 import pytest
+from aiohttp import ClientSession
 from conftest import Node, paired, tiny_model
 
 from gramscii_network import catalogue, cli, identity
@@ -81,3 +82,18 @@ async def test_the_catalogue_is_changed_only_on_the_server(office, monkeypatch):
     with pytest.raises(SystemExit, match="change its catalogue on the server"):
         cli.remove(type("Args", (), {"name": "tiny"})())
     assert not a.me.invites
+
+
+async def test_a_member_registers_only_as_the_device_its_certificate_names(office):
+    server, (a, b), _ = office
+    await _round(server, [a, b])
+    impostor = {"state": {**a.agent.state(), "device": b.me.device}, "port": a.door.port}
+    async with ClientSession() as session:
+        async with session.post(
+            f"https://127.0.0.1:{server.door.port}/register",
+            json=impostor,
+            ssl=a.me.context(server=False),
+            server_hostname=identity.hostname(server.me.device),
+        ) as response:
+            assert response.status == 403
+    assert server.agent.peers[b.me.device].seen.port == b.door.port

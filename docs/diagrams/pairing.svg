@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="460" viewBox="0 0 820 460" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Pairing: the new device commits to its keys, both devices show the same six digits, the owner confirms, the certificate arrives encrypted</title>
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+  </defs>
+  <style>
+    .card { fill: #ffffff; stroke: #d0d7de; }
+    .box { fill: #f6f8fa; stroke: #57606a; stroke-width: 1.5; }
+    .note { fill: #fff8c5; stroke: #d4a72c; }
+    .name { font-size: 15px; font-weight: 600; fill: #1f2328; text-anchor: middle; }
+    .sub { font-size: 13px; fill: #57606a; text-anchor: middle; }
+    .life { stroke: #8c959f; stroke-width: 1.5; stroke-dasharray: 4 4; }
+    .line { stroke: #57606a; stroke-width: 1.5; fill: none; }
+    .label { font-size: 13px; fill: #1f2328; text-anchor: middle; }
+    .end { text-anchor: end; }
+  </style>
+  <rect class="card" x="0.5" y="0.5" width="819" height="459" rx="12"/>
+
+  <rect class="box" x="40" y="24" width="220" height="56" rx="8"/>
+  <text class="name" x="150" y="48">New device</text>
+  <text class="sub" x="150" y="68">runs join</text>
+  <rect class="box" x="560" y="24" width="220" height="56" rx="8"/>
+  <text class="name" x="670" y="48">Device in the network</text>
+  <text class="sub" x="670" y="68">runs invite</text>
+  <line class="life" x1="150" y1="80" x2="150" y2="440"/>
+  <line class="life" x1="670" y1="80" x2="670" y2="440"/>
+
+  <text class="label" x="410" y="106">1. a commitment: the hash of its exchange key,</text>
+  <text class="label" x="410" y="124">a nonce and the public key it wants certified</text>
+  <line class="line" x1="150" y1="136" x2="668" y2="136" marker-end="url(#head)"/>
+
+  <text class="label" x="410" y="184">2. its exchange key (X25519)</text>
+  <line class="line" x1="670" y1="196" x2="152" y2="196" marker-end="url(#head)"/>
+
+  <text class="label" x="410" y="226">3. its exchange key, the nonce and</text>
+  <text class="label" x="410" y="244">the public key it wants certified</text>
+  <line class="line" x1="150" y1="256" x2="668" y2="256" marker-end="url(#head)"/>
+
+  <rect class="note" x="110" y="276" width="600" height="36" rx="6"/>
+  <text class="label" x="410" y="299">both derive the same secret and show the same six digits</text>
+
+  <path class="line" d="M670,334 H720 V364 H672" marker-end="url(#head)"/>
+  <text class="label end" x="650" y="354">4. its owner confirms that the digits match</text>
+
+  <text class="label" x="410" y="390">5. a certificate for the new device, encrypted with the secret</text>
+  <text class="label" x="410" y="408">(without a server, the network's key too)</text>
+  <line class="line" x1="670" y1="420" x2="152" y2="420" marker-end="url(#head)"/>
+</svg>

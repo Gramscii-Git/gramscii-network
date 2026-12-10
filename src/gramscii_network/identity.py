@@ -106,9 +106,18 @@ class Identity:
         return context
 
 
+SUFFIX = ".gramscii-network"
+
+
 def hostname(device: str) -> str:
     """The name a device's certificate carries: a client reaching a peer by address checks it against this."""
-    return f"{device}.gramscii-network"
+    return f"{device}{SUFFIX}"
+
+
+def device_of(certificate: dict) -> str | None:
+    """The device a verified peer certificate names, as `ssl.SSLObject.getpeercert()` gives it."""
+    names = [value for kind, value in certificate.get("subjectAltName", ()) if kind == "DNS" and value.endswith(SUFFIX)]
+    return names[0].removesuffix(SUFFIX) if len(names) == 1 else None
 
 
 def _write(path: Path, data: bytes, secret: bool) -> None:

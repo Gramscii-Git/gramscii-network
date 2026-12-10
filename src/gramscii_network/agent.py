@@ -198,6 +198,12 @@ class Agent:
                 if peer.misses >= MISSES:
                     peer.state = None
                 continue
+            if state["device"] != peer.seen.device:
+                log.warning("device %s spoke for %s: not believed", peer.seen.device, state["device"])
+                peer.misses += 1
+                if peer.misses >= MISSES:
+                    peer.state = None
+                continue
             peer.state, peer.misses = state, 0
             if state["catalogue"] != self.catalogue.digest:
                 entries = await self._call(peer.seen, "GET", "/catalogue")
@@ -428,6 +434,11 @@ class Agent:
         device = state["device"]
         if state["network"] != self.me.network_id or device == self.me.device:
             return _error(400, "this registration is not for this network's server", "invalid_request_error")
+        if device != identity.device_of(request.transport.get_extra_info("ssl_object").getpeercert()):
+            log.warning(
+                "a device registering from %s spoke for %s, which its certificate does not name", request.remote, device
+            )
+            return _error(403, "a device registers only as the device its certificate names", "forbidden")
         if device not in self.peers:
             log.info("device %s registered from %s", state["name"], request.remote)
         self.peers[device] = Peer(Seen(device, (request.remote,), int(data["port"])), state)
