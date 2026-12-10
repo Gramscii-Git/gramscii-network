@@ -97,7 +97,9 @@ class Node:
         binary = me.root / "llama-server"
         binary.write_text(STAND_IN)
         binary.chmod(0o755)
-        self.settings = identity.Settings(lend, download, None, free_port(), free_port(), str(binary))
+        self.settings = identity.Settings(
+            lend, download, None, free_port(), free_port(), str(binary), free_port(), free_port()
+        )
         self.files = Files(me.root / "models")
         machine = Hardware(name, 16 * GIB, "metal", 16 * GIB * 2 // 3, 100 * GIB)
         self.servers = Servers(self.files, 10 * GIB, str(binary), me.root / "logs")
@@ -113,6 +115,8 @@ class Node:
         self.gateway = TestServer(self.agent.serving.app(), host="127.0.0.1")
         await self.gateway.start_server()
         await self.agent.door.open("127.0.0.1", self.port)
+        if self.me.invites:
+            await self.agent.phones.open("127.0.0.1", self.settings.phone_port, self.settings.certificate_port)
         return self
 
     async def close(self):
@@ -140,7 +144,7 @@ def signed_long_ago(monkeypatch):
 def joined_before_manifests(root, first: identity.Identity, server: dict | None) -> identity.Identity:
     """A device paired the way gramscii-network 0.1 paired it: a certificate, and no manifest."""
     key, public = identity.device_key()
-    return identity.join(root, first.bundle(public, server), key)
+    return identity.join(root, first.bundle(public, server, "computer"), key)
 
 
 def created(root, network: str, server: bool = False) -> identity.Identity:

@@ -11,7 +11,7 @@ import urllib.request
 from aiohttp import ClientSession, web
 from zeroconf import IPVersion
 
-from .. import agent, catalogue, hardware, identity, manifest, pairing, peers
+from .. import agent, catalogue, hardware, identity, manifest, pairing, peers, phones
 from ..backend import Files
 from ..discovery import SERVICE, Announcer, Seen, addresses, browse
 from ..placement import Device, plan
@@ -99,10 +99,12 @@ async def invite() -> None:
         pairing.SERVICE, me.device, port, {"name": name, "network_name": me.network}, None, lambda device, seen: None
     )
     await announcer.start()
+    identity.store(root / phones.INVITATION, json.dumps({"port": port}).encode(), secret=False)
+    here = (addresses() or ["<this address>"])[0]
     print(
         f"Invitation to {me.network!r} open for {pairing.WINDOW // 60} minutes: run `gramscii-network join` on the"
-        f" new device. Where devices cannot find each other, run `gramscii-network join --address"
-        f" {(addresses() or ['<this address>'])[0]}:{port}`."
+        f" new computer. Where devices cannot find each other, run `gramscii-network join --address {here}:{port}`."
+        f" On a phone, open https://{here}:{settings.phone_port} (`gramscii-network phone` shows the first steps)."
     )
     try:
         paired = await asyncio.wait_for(invitation.done, pairing.WINDOW)
@@ -110,6 +112,7 @@ async def invite() -> None:
     except TimeoutError:
         print("The invitation expired: no device was added.")
     finally:
+        (root / phones.INVITATION).unlink(missing_ok=True)
         await announcer.stop()
         await runner.cleanup()
 
@@ -137,8 +140,7 @@ async def join(address: str | None) -> None:
     key, public = identity.device_key()
     request = {"key": public, "name": hardware.detect(root / "models").name, "kind": "computer"}
     bundle = await pairing.join(
-        host,
-        int(port),
+        f"http://{host}:{port}",
         request,
         lambda digits: print(f"\nCode: {digits}\nCheck that the other device shows the same code and confirm there."),
     )
@@ -148,12 +150,26 @@ async def join(address: str | None) -> None:
     print(f"This device is now in {me.network!r}, {kind}. Start it with `gramscii-network start`.")
 
 
+def phone(args) -> None:
+    root = identity.home()
+    me = identity.load(root)
+    if not me.invites:
+        raise SystemExit("In a network with a server, phones join through the server: run this there.")
+    settings = identity.settings(root)
+    here = (addresses() or ["<this address>"])[0]
+    print(f"To add a phone to {me.network!r}, with this computer running (`gramscii-network start`):")
+    print(f"1. On the phone, open http://{here}:{settings.certificate_port} and install the network's certificate.")
+    print("   Before trusting it, check that its SHA-256 fingerprint, in its details on the phone, is:")
+    print(f"   {phones.fingerprint(root)}")
+    print(f"2. Run `gramscii-network invite` here, open https://{here}:{settings.phone_port} on the phone, and pair.")
+
+
 def devices(args) -> None:
     root = identity.home()
     me = identity.load(root)
     held = manifest.load(root)
     network = running(root)
-    online = {device["device"] for device in network["devices"]} if network else set()
+    online = {device["device"] for device in [*network["devices"], *network["phones"]]} if network else set()
     revoked = len(held.entries) - len(held.admitted)
     print(f"Network {me.network!r}: {len(held.admitted)} devices admitted, {revoked} revoked")
     if not held.entries:
@@ -196,15 +212,23 @@ async def revoke(named: str, yes: bool) -> None:
             seen[device] = Seen(device, tuple(info.parsed_addresses(IPVersion.V4Only)), info.port)
     async with ClientSession() as session:
         answered = await peers.answering(me, session, seen)
-        names = {entry.device: entry.name for entry in manifest.load(root).admitted}
-        left = [device for device in names if device not in answered and device not in (me.device, target.device)]
+        admitted = manifest.load(root).admitted
+        names = {entry.device: entry.name for entry in admitted}
+        phones = [entry.name for entry in admitted if entry.kind == "phone" and entry.device != target.device]
+        left = [
+            entry.device
+            for entry in admitted
+            if entry.kind == "computer" and entry.device not in (*answered, me.device, target.device)
+        ]
         print(
-            f"Revoking {target.name} [{target.device}]. Without a server every device holds the network's key, so the"
-            " network gets a new one."
+            f"Revoking {target.name} [{target.device}]. Without a server every computer holds the network's key, so"
+            " the network gets a new one."
         )
-        print("  It goes to: " + (", ".join(names[device] for device in answered) or "this device only"))
+        print("  It goes to: " + (", ".join(names[device] for device in answered) or "this computer only"))
         if left:
             print("  Not reachable now, so revoked too, to pair again: " + ", ".join(names[device] for device in left))
+        if phones:
+            print("  Phones stay, and each installs the network's new certificate: " + ", ".join(phones))
         if not yes:
             answer = await asyncio.to_thread(input, "Go ahead? [y/N] ")
             if answer.strip().lower() not in ("y", "yes"):
@@ -219,6 +243,17 @@ async def revoke(named: str, yes: bool) -> None:
 def start(args) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     asyncio.run(agent.run(identity.home()))
+
+
+def phone_capacity(report: dict) -> str:
+    """What a phone reported it could hold."""
+    parts = [
+        f"{gb(report['storage'])} of storage" if report.get("storage") is not None else "",
+        f"about {report['memory']:g} GB of memory" if report.get("memory") is not None else "",
+        f"{gb(report['wasm_memory'])} for a model in the browser" if report.get("wasm_memory") is not None else "",
+        f"GPU {report['gpu']}" if report.get("gpu") else "no GPU in the browser",
+    ]
+    return ", ".join(part for part in parts if part)
 
 
 def status(args) -> None:
@@ -247,6 +282,8 @@ def status(args) -> None:
             f"  {device['name']} [{device['device']}], version {device['version']}: {device['accelerator']},"
             f" {gb(device['memory'])} for models, {lending}, ready: {', '.join(device['ready']) or 'nothing yet'}"
         )
+    for device in network["phones"]:
+        print(f"  {device['name']} [{device['device']}], phone: {phone_capacity(device)}")
     if network["unreachable"]:
         print("  unreachable: " + ", ".join(network["unreachable"]))
     print("Plan")

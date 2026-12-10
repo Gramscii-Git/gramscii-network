@@ -5,6 +5,7 @@ the manifest's to say (manifest.py)."""
 
 import datetime
 import hashlib
+import ipaddress
 import json
 import os
 import secrets
@@ -28,7 +29,11 @@ download = true
 peer_port = 8470
 gateway_port = 8471
 llama_server = "llama-server"
+# phone_port serves the web app to phones over HTTPS, certificate_port the network's certificate they install first.
+phone_port = 8472
+certificate_port = 8473
 """
+BROWSER_DAYS = 365  # how long the phone door's certificate lasts: phones accept at most 398 days
 
 
 BACKDATE = datetime.timedelta(minutes=5)  # a certificate is valid from this long before it is signed, for slow clocks
@@ -46,6 +51,8 @@ class Settings:
     peer_port: int
     gateway_port: int
     llama_server: str
+    phone_port: int
+    certificate_port: int
 
 
 def settings(root: Path) -> Settings:
@@ -60,6 +67,8 @@ def settings(root: Path) -> Settings:
         int(data["peer_port"]),
         int(data["gateway_port"]),
         data["llama_server"],
+        int(data.get("phone_port", 8472)),  # settings written before phones joined lack the two
+        int(data.get("certificate_port", 8473)),
     )
 
 
@@ -89,9 +98,9 @@ class Identity:
         key = serialization.load_pem_private_key((self.root / "network.key").read_bytes(), password=None)
         return certificate, key
 
-    def bundle(self, public_key: str, server: dict | None) -> dict:
+    def bundle(self, public_key: str, server: dict | None, kind: str) -> dict:
         """What a new device receives when it is paired: a new device id, its certificate for the public key it
-        sent, and the network's key too when there is no server."""
+        sent, and the network's key too for a computer in a network without a server. A phone never holds it."""
         authority, authority_key = self.authority()
         device = secrets.token_hex(6)
         certificate = certify(authority, authority_key, device, serialization.load_pem_public_key(public_key.encode()))
@@ -100,7 +109,7 @@ class Identity:
             "device": device,
             "certificate": (self.root / "network.pem").read_text(),
             "device_certificate": pem(certificate),
-            "key": (self.root / "network.key").read_text() if server is None else None,
+            "key": (self.root / "network.key").read_text() if server is None and kind == "computer" else None,
             "server": server,
         }
 
@@ -198,6 +207,32 @@ def _certificate(
             .add_extension(x509.SubjectAlternativeName([x509.DNSName(hostname(subject))]), critical=False)
         )
     return builder.sign(issuer_key, hashes.SHA256())
+
+
+def browser_certificate(me: Identity, addresses: list[str]) -> str:
+    """A certificate for this device's own key that a phone's browser accepts once the network's certificate is
+    installed on it: it names this device's addresses, serves TLS only and lasts BROWSER_DAYS. PEM."""
+    authority, authority_key = me.authority()
+    own = serialization.load_pem_private_key((me.root / "device.key").read_bytes(), password=None).public_key()
+    now = datetime.datetime.now(datetime.UTC)
+    names = [x509.DNSName(hostname(me.device)), *(x509.IPAddress(ipaddress.ip_address(a)) for a in addresses)]
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, me.device)]))
+        .issuer_name(authority.subject)
+        .public_key(own)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - BACKDATE)
+        .not_valid_after(now + datetime.timedelta(days=BROWSER_DAYS))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, False, False), critical=True)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(x509.SubjectAlternativeName(names), critical=False)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(own), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(authority_key.public_key()), critical=False)
+        .sign(authority_key, hashes.SHA256())
+    )
+    return pem(certificate)
 
 
 def _prepare(root: Path) -> None:

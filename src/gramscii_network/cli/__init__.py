@@ -5,7 +5,7 @@ import asyncio
 
 from .. import __version__
 from .models import add, download, list_models, remove, search
-from .network import create, devices, invite, join, revoke, start, status
+from .network import create, devices, invite, join, phone, revoke, start, status
 
 
 def main() -> None:
@@ -21,6 +21,7 @@ def main() -> None:
     command.add_argument("--address", help="the invitation's address, where devices cannot find each other")
     command.set_defaults(run=lambda a: asyncio.run(join(a.address)))
     commands.add_parser("start", help="run this device in the network").set_defaults(run=start)
+    commands.add_parser("phone", help="how to add a phone to the network").set_defaults(run=phone)
     commands.add_parser("devices", help="the devices the manifest admits, and those revoked").set_defaults(run=devices)
     command = commands.add_parser("revoke", help="take a device out of the network")
     command.add_argument("device", help="its id, or its name when no other device has it")

@@ -135,7 +135,7 @@ async def test_a_device_the_manifest_does_not_declare_is_neither_asked_nor_answe
     a, b, _ = mesh
     # Made with the network's own key, so its certificate is genuine, but never paired: the manifest lacks it.
     key, public = identity.device_key()
-    undeclared = identity.join(tmp_path / "u", a.me.bundle(public, None), key)
+    undeclared = identity.join(tmp_path / "u", a.me.bundle(public, None, "computer"), key)
     async with ClientSession() as session:
         async with session.get(
             f"https://127.0.0.1:{b.port}/state",

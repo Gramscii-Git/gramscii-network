@@ -254,7 +254,7 @@ def welcome(me: identity.Identity, request: dict, server: dict | None) -> dict:
     """What a device that has just paired receives: its identity (identity.bundle), declared in the manifest, and
     the manifest itself."""
     check_request(request)
-    bundle = me.bundle(request["key"], server)
+    bundle = me.bundle(request["key"], server, request["kind"])
     declare(me, bundle["device"], request["name"], request["kind"], bundle["device_certificate"])
     return bundle | {"manifest": load(me.root).export()}
 

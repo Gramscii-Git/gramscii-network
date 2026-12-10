@@ -1,6 +1,6 @@
 [project]
 name = "gramscii-network"
-version = "0.2.1"
+version = "0.3.0"
 description = "Devices on one private network share their local AI models"
 readme = "README.md"
 license = "MIT"
@@ -19,6 +19,12 @@ gramscii-network = "gramscii_network.cli:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build]
+# The phone app, built by web/build.sh, is ignored by git and goes into every package.
+artifacts = ["src/gramscii_network/web/"]
+
+[tool.hatch.build.hooks.custom]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

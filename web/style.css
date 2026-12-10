@@ -1,0 +1,80 @@
+:root {
+  --ink: #1d1d1f;
+  --muted: #6e6e73;
+  --paper: #f6f5f2;
+  --card: #ffffff;
+  --line: #dedcd6;
+  --accent: #2f5d8a;
+  --problem: #a33a2b;
+  --radius: 12px;
+  --gap: 1rem;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+}
+
+body { margin: 0; }
+
+main {
+  max-width: 34rem;
+  margin: 0 auto;
+  padding: var(--gap);
+  display: grid;
+  gap: var(--gap);
+}
+
+h1 { font-size: 1.6rem; margin: 0.5rem 0 0; overflow-wrap: anywhere; }
+h2 { font-size: 1rem; margin: 0 0 0.5rem; color: var(--muted); font-weight: 600; }
+p { margin: 0; line-height: 1.45; }
+code { overflow-wrap: anywhere; }
+
+header p { color: var(--muted); }
+
+section {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: var(--gap);
+}
+
+ul, ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 0.6rem; }
+li { display: grid; gap: 0.15rem; overflow-wrap: anywhere; }
+li span { color: var(--muted); font-size: 0.9rem; }
+
+label { display: grid; gap: 0.4rem; font-weight: 600; }
+
+input, textarea, select, button {
+  font: inherit;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  padding: 0.7rem 0.8rem;
+  background: var(--card);
+  color: var(--ink);
+  width: 100%;
+  box-sizing: border-box;
+}
+
+button {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+button:disabled { opacity: 0.5; }
+
+.digits {
+  font-size: 2.6rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.problem, section.problem p { color: var(--problem); }
+section.problem { display: grid; gap: 0.6rem; border-color: var(--problem); }
+section.problem button { background: var(--card); color: var(--problem); border-color: var(--problem); }
+
+.chat { display: grid; gap: 0.6rem; }
+.chat ol li { padding: 0.6rem 0.8rem; border-radius: 10px; background: var(--paper); white-space: pre-wrap; }
+.chat ol li.asks { background: #e7eef6; justify-self: end; }

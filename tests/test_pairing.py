@@ -5,6 +5,8 @@ import pytest
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
 from conftest import created, paired
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from gramscii_network import identity, manifest, pairing
 
@@ -31,7 +33,9 @@ async def test_both_devices_show_the_same_code_and_the_bundle_arrives_only_after
         return True
 
     invitation, server = await _invited(confirm)
-    bundle = await pairing.join("127.0.0.1", server.port, REQUEST, lambda digits: shown.setdefault("joiner", digits))
+    bundle = await pairing.join(
+        f"http://127.0.0.1:{server.port}", REQUEST, lambda digits: shown.setdefault("joiner", digits)
+    )
     await server.close()
     assert bundle == {"network": "home", "for": REQUEST}
     assert shown["inviter"] == shown["joiner"] and len(shown["joiner"]) == 7
@@ -45,7 +49,7 @@ async def test_a_refusal_sends_nothing():
 
     invitation, server = await _invited(confirm)
     with pytest.raises(SystemExit, match="refused on the other device"):
-        await pairing.join("127.0.0.1", server.port, REQUEST, lambda digits: None)
+        await pairing.join(f"http://127.0.0.1:{server.port}", REQUEST, lambda digits: None)
     await server.close()
     assert invitation.done.result() is False
 
@@ -80,9 +84,24 @@ async def test_a_name_that_could_write_to_the_owner_s_terminal_is_refused_before
 
     invitation, server = await _invited(confirm)
     with pytest.raises(SystemExit, match="not valid"):
-        await pairing.join("127.0.0.1", server.port, REQUEST | {"name": "\x1b[2J"}, lambda digits: None)
+        await pairing.join(f"http://127.0.0.1:{server.port}", REQUEST | {"name": "\x1b[2J"}, lambda digits: None)
     await server.close()
     assert invitation.done.result() is False
+
+
+def test_the_phone_app_pairs_with_the_same_values_for_the_same_keys():
+    """web/src/pairing.rs holds these values too: a change to pairing here fails until the phone app follows it."""
+    phone = X25519PrivateKey.from_private_bytes(bytes([1] * 32))
+    computer = X25519PrivateKey.from_private_bytes(bytes([2] * 32))
+    request = '{"key": "K", "kind": "phone", "name": "Phone"}'
+    commitment = hashlib.sha256(pairing._public(phone) + bytes([3] * 32) + request.encode()).digest()
+    transcript = commitment + pairing._public(computer) + pairing._public(phone)
+    key, digits = pairing._agree(computer, pairing._public(phone), transcript)
+    assert pairing._public(computer).hex() == "ce8d3ad1ccb633ec7b70c17814a5c76ecd029685050d344745ba05870e587d59"
+    assert commitment.hex() == "c0e14dfa0b7204eca39cf2c977f16f66ddd87740bb7004d2c20c3ebf38c84ef8"
+    assert digits == "536 426"
+    sealed = AESGCM(key).encrypt(bytes([4] * 12), b'{"device": "abc"}', transcript)
+    assert sealed.hex() == "6de2c3f9a19da078be2f31fb1e7f380c46087af892af7b8f2d6a83d2cc7ce8e26f"
 
 
 def test_without_a_server_every_device_holds_the_network_key(tmp_path):

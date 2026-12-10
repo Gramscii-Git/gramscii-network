@@ -98,16 +98,15 @@ class Invitation:
         return web.json_response({"nonce": _b64(sealed_nonce), "box": _b64(box)})
 
 
-async def join(address: str, port: int, request: dict, show: Callable[[str], None]) -> dict:
-    """Pairs with the invitation at address:port with `request`: the PEM public key to certify ("key"), this
-    device's name and its kind. `show` displays the digits to compare. Returns the bundle."""
+async def join(base: str, request: dict, show: Callable[[str], None], ssl=None) -> dict:
+    """Pairs with the invitation at `base` (http://address:port) with `request`: the PEM public key to certify
+    ("key"), this device's name and its kind. `show` displays the digits to compare. Returns the bundle."""
     key = X25519PrivateKey.generate()
     nonce = os.urandom(32)
     asked = json.dumps(request, sort_keys=True)
     commitment = hashlib.sha256(_public(key) + nonce + asked.encode()).digest()
-    base = f"http://{address}:{port}"
     async with ClientSession(timeout=ClientTimeout(total=WINDOW + 30)) as session:
-        async with session.post(f"{base}/commit", json={"commitment": _b64(commitment)}) as response:
+        async with session.post(f"{base}/commit", json={"commitment": _b64(commitment)}, ssl=ssl) as response:
             answer = await response.json()
             if response.status != 200:
                 raise SystemExit(f"Pairing refused: {answer['error']}")
@@ -116,7 +115,7 @@ async def join(address: str, port: int, request: dict, show: Callable[[str], Non
         sealing, digits = _agree(key, other, transcript)
         show(digits)
         reveal = {"public": _b64(_public(key)), "nonce": _b64(nonce), "request": asked}
-        async with session.post(f"{base}/reveal", json=reveal) as response:
+        async with session.post(f"{base}/reveal", json=reveal, ssl=ssl) as response:
             answer = await response.json()
             if response.status != 200:
                 raise SystemExit(f"Pairing refused: {answer['error']}")

@@ -143,6 +143,7 @@ class Serving:
                     for device, models in sorted(agent.plan.holds.items())
                 ],
                 "homeless": list(agent.plan.homeless),
+                "phones": agent.phones.online(),
             }
         )
 

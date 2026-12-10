@@ -1,0 +1,194 @@
+"""Phones: a phone, played here by Python with the phone's own protocol, pairs through the phone door of a real agent
+and uses the network through it."""
+
+import base64
+import datetime
+import ipaddress
+import json
+import ssl
+
+import pytest
+from aiohttp import ClientSession
+from aiohttp.test_utils import TestServer
+from conftest import Node, created, paired, tiny_model
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from gramscii_network import catalogue, identity, manifest, pairing, peers, phones
+
+
+class Phone:
+    """What the web app does, with the same keys and the same requests."""
+
+    def __init__(self, node: Node):
+        self.node = node
+        self.key, self.public = identity.device_key()
+        self.base = f"https://127.0.0.1:{node.settings.phone_port}"
+        self.trust = ssl.create_default_context(cafile=node.me.root / "network.pem")
+        self.device: str | None = None
+        self.token: str | None = None
+
+    async def pair(self, name: str = "Telefono di Anna") -> dict:
+        async def confirm(digits, request):
+            return True
+
+        invitation = pairing.Invitation(lambda request: manifest.welcome(self.node.me, request, None), confirm)
+        server = TestServer(invitation.app(), host="127.0.0.1")
+        await server.start_server()
+        identity.store(self.node.me.root / phones.INVITATION, json.dumps({"port": server.port}).encode(), False)
+        try:
+            request = {"key": self.public, "name": name, "kind": "phone"}
+            bundle = await pairing.join(f"{self.base}/pair", request, lambda digits: None, ssl=self.trust)
+        finally:
+            (self.node.me.root / phones.INVITATION).unlink()
+            await server.close()
+        self.device = bundle["device"]
+        return bundle
+
+    async def call(self, method: str, path: str, **options):
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        async with ClientSession() as session:
+            async with session.request(
+                method, f"{self.base}{path}", ssl=self.trust, headers=headers, **options
+            ) as response:
+                return response.status, await response.json()
+
+    def sign(self, challenge: str) -> str:
+        return base64.b64encode(self.key.sign(base64.b64decode(challenge), ec.ECDSA(hashes.SHA256()))).decode()
+
+    async def sign_in(self) -> int:
+        _, answer = await self.call("GET", "/phone/challenge")
+        signed = {"device": self.device, "challenge": answer["challenge"], "signature": self.sign(answer["challenge"])}
+        status, answer = await self.call("POST", "/phone/session", json=signed)
+        self.token = answer.get("token")
+        return status
+
+
+@pytest.fixture
+async def home(tmp_path, fake_hub):
+    tiny = await tiny_model("tiny", "tiny-Q4_K_M.gguf")
+    me = created(tmp_path / "a", "home")
+    catalogue.save(me.root, catalogue.Catalogue(()).put(tiny))
+    node = await Node(me, "Mac A").start()
+    yield node, tiny
+    await node.close()
+
+
+async def test_a_phone_pairs_through_the_phone_door_and_never_receives_the_network_key(home):
+    node, _ = home
+    phone = Phone(node)
+    bundle = await phone.pair()
+    assert bundle["key"] is None and bundle["server"] is None
+    entry = manifest.load(node.me.root).get(phone.device)
+    assert (entry.name, entry.kind, entry.revoked) == ("Telefono di Anna", "phone", None)
+
+
+async def test_without_an_open_invitation_the_phone_door_says_so(home):
+    node, _ = home
+    status, answer = await Phone(node).call("POST", "/pair/commit", json={"commitment": "x"})
+    assert (status, answer["error"]["type"]) == (409, "closed")
+
+
+async def test_a_phone_proves_itself_by_signing_a_challenge_with_its_declared_key(home):
+    node, _ = home
+    phone = Phone(node)
+    await phone.pair()
+    assert (await phone.call("GET", "/phone/network"))[0] == 401
+    assert await phone.sign_in() == 200
+    status, network = await phone.call("GET", "/phone/network")
+    assert status == 200 and network["network"] == "home" and network["devices"][0]["name"] == "Mac A"
+    # A challenge answers once, a signature by another key answers never, and a computer opens no phone session.
+    _, answer = await phone.call("GET", "/phone/challenge")
+    signed = {"device": phone.device, "challenge": answer["challenge"], "signature": phone.sign(answer["challenge"])}
+    assert (await phone.call("POST", "/phone/session", json=signed))[0] == 200
+    assert (await phone.call("POST", "/phone/session", json=signed))[0] == 403
+    impostor = Phone(node)
+    impostor.device = phone.device
+    assert await impostor.sign_in() == 403
+    computer = Phone(node)
+    computer.device = node.me.device
+    computer.key = serialization.load_pem_private_key((node.me.root / "device.key").read_bytes(), password=None)
+    assert await computer.sign_in() == 403
+
+
+async def test_a_revoked_phone_loses_its_session_and_opens_no_other(home):
+    node, _ = home
+    phone = Phone(node)
+    await phone.pair()
+    assert await phone.sign_in() == 200
+    manifest.revoke(node.me, phone.device)
+    node.agent.reread_manifest()
+    assert (await phone.call("GET", "/phone/network"))[0] == 401
+    assert await phone.sign_in() == 403
+
+
+async def test_a_phone_asks_the_network_s_models_and_reports_what_it_could_hold(home):
+    node, tiny = home
+    await node.agent.download(tiny)
+    phone = Phone(node)
+    await phone.pair()
+    await phone.sign_in()
+    status, models = await phone.call("GET", "/phone/v1/models")
+    assert status == 200 and [model["id"] for model in models["data"]] == ["tiny"]
+    status, answer = await phone.call("POST", "/phone/v1/embeddings", json={"model": "tiny", "input": "ciao"})
+    assert (status, answer["input"]) == (200, "ciao")
+    report = {"version": "0.3.0", "storage": 64 << 30, "memory": 8, "wasm_memory": 2 << 30, "gpu": "apple"}
+    assert (await phone.call("POST", "/phone/report", json=report))[0] == 200
+    assert (await phone.call("POST", "/phone/report", json={"storage": "a lot"}))[0] == 400
+    _, network = await phone.call("GET", "/phone/network")
+    assert network["phones"] == [{"device": phone.device, "name": "Telefono di Anna", "kind": "phone", **report}]
+
+
+async def test_the_phone_door_certificate_names_this_computer_and_lasts_what_phones_accept(home):
+    node, _ = home
+    certificate = x509.load_pem_x509_certificate((node.me.root / "browser.pem").read_bytes())
+    authority = x509.load_pem_x509_certificate((node.me.root / "network.pem").read_bytes())
+    certificate.verify_directly_issued_by(authority)
+    names = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert ipaddress.ip_address("127.0.0.1") in names.get_values_for_type(x509.IPAddress)
+    usage = certificate.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    assert list(usage) == [x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]
+    lasts = certificate.not_valid_after_utc - certificate.not_valid_before_utc
+    assert lasts <= datetime.timedelta(days=398)
+
+
+async def test_the_certificate_page_hands_out_the_network_certificate_and_its_fingerprint(home):
+    node, _ = home
+    base = f"http://127.0.0.1:{node.settings.certificate_port}"
+    async with ClientSession() as session:
+        async with session.get(f"{base}/") as response:
+            page = await response.text()
+        async with session.get(f"{base}/gramscii-network.crt") as response:
+            der = await response.read()
+            kind = response.headers["Content-Type"]
+    assert phones.fingerprint(node.me.root) in page
+    assert kind == "application/x-x509-ca-cert"
+    assert der == x509.load_pem_x509_certificate((node.me.root / "network.pem").read_bytes()).public_bytes(
+        serialization.Encoding.DER
+    )
+
+
+async def test_a_phone_stays_when_the_network_gets_a_new_key_though_it_cannot_answer(tmp_path):
+    first = created(tmp_path / "a", "home")
+    away = paired(tmp_path / "b", first, None)
+    phone = paired(tmp_path / "p", first, None, name="Telefono", kind="phone")
+    gone = paired(tmp_path / "c", first, None)
+    assert not (tmp_path / "p" / "network.key").exists()
+    async with ClientSession() as session:
+        assert await peers.rekey(first, session, {gone.device}, [], {}) == []
+    held = manifest.load(first.root)
+    assert held.admits(phone.device) and not held.admits(gone.device) and not held.admits(away.device)
+
+
+async def test_after_a_new_network_key_the_phone_door_answers_under_it(home):
+    node, _ = home
+    phone = Phone(node)
+    await phone.pair()
+    async with ClientSession() as session:
+        await peers.rekey(node.me, session, set(), [], {})
+    await node.agent.rekeyed()
+    certificate = x509.load_pem_x509_certificate((node.me.root / "browser.pem").read_bytes())
+    certificate.verify_directly_issued_by(x509.load_pem_x509_certificate((node.me.root / "network.pem").read_bytes()))
+    phone.trust = ssl.create_default_context(cafile=node.me.root / "network.pem")  # the certificate installed again
+    assert await phone.sign_in() == 200

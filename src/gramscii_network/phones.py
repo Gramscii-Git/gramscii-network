@@ -1,0 +1,258 @@
+"""The doors a phone's browser reaches, on a computer that holds the network's key. A phone holds no network key and
+shows no certificate in TLS, so:
+
+- the certificate page, plain HTTP, hands out the network's certificate, which the phone installs once after
+  comparing its fingerprint with the one `gramscii-network phone` prints on the computer;
+- the phone door, HTTPS with a certificate the network's key signs for this computer's addresses
+  (identity.browser_certificate), serves the web app (built from the repository's web/ folder into web/ here),
+  forwards pairing to the invitation `gramscii-network invite` opened on this computer, and answers a phone that
+  opened a session by signing a challenge with its own key, the one the manifest declares for it.
+
+Through the door a phone sees the network as the gateway does and asks its models, and reports what it could hold."""
+
+import base64
+import hashlib
+import html
+import json
+import logging
+import secrets
+import ssl
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from aiohttp import ClientError, ClientTimeout, web
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from . import identity, pairing
+from .discovery import addresses
+from .serving import error
+
+if TYPE_CHECKING:
+    from .agent import Agent
+
+log = logging.getLogger("gramscii-network")
+
+APP = Path(__file__).parent / "web"  # the built web app
+TYPES = {".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".css": "text/css"}
+INVITATION = "invitation.json"  # written by `invite` while its invitation is open: the port it listens on
+CHALLENGE = 60  # seconds a challenge may be answered
+SESSION = 12 * 3600  # seconds a phone's session lasts
+ONLINE = 60  # seconds since its last report a phone counts as online
+REPORT = {"version": str, "storage": int, "memory": float, "wasm_memory": int, "gpu": str}  # what a phone reports
+PHONE = web.RequestKey("phone", str)  # the phone a request comes from
+
+
+def fingerprint(root: Path) -> str:
+    """The network certificate's SHA-256 fingerprint, as a phone shows it in the certificate's details."""
+    der = x509.load_pem_x509_certificate((root / "network.pem").read_bytes()).public_bytes(serialization.Encoding.DER)
+    return " ".join(f"{byte:02X}" for byte in hashlib.sha256(der).digest())
+
+
+def _reported(data: dict) -> dict:
+    """The fields of a phone's report, each of its type or null."""
+    kept = {}
+    for key, kind in REPORT.items():
+        value = data.get(key)
+        accepted = (float, int) if kind is float else (kind,)
+        wrong = (
+            isinstance(value, bool) or not isinstance(value, accepted) or (isinstance(value, str) and len(value) > 200)
+        )
+        if value is not None and wrong:
+            raise ValueError(f"{key} is not a {kind.__name__}")
+        kept[key] = value
+    return kept
+
+
+class Phones:
+    def __init__(self, agent: "Agent"):
+        self.agent = agent
+        self.challenges: dict[str, float] = {}  # challenge -> until when it may be answered
+        self.sessions: dict[str, tuple[str, float]] = {}  # token -> phone, until when
+        self.reports: dict[str, dict] = {}  # phone -> its last report, with when it came
+        self.runners: list[web.AppRunner] = []
+        self.address: tuple[str, int, int] | None = None
+
+    def online(self) -> list[dict]:
+        """The phones that reported in the last ONLINE seconds and the manifest still admits."""
+        now = time.monotonic()
+        return [
+            {key: value for key, value in report.items() if key != "seen"}
+            for device, report in self.reports.items()
+            if now - report["seen"] < ONLINE and self.agent.manifest.admits(device)
+        ]
+
+    # The certificate page.
+
+    async def page(self, request: web.Request) -> web.Response:
+        name = html.escape(self.agent.me.network)
+        body = (
+            "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+            f"<title>{name}: the network's certificate</title>"
+            "<style>body { font-family: system-ui, sans-serif; max-width: 34rem; margin: 2rem auto; padding: 0 1rem }"
+            " code { overflow-wrap: anywhere }</style></head><body>"
+            f"<h1>Network {name}</h1>"
+            "<p>Install the network's certificate once, so this phone can trust the computers of the network.</p>"
+            "<p><a href='/gramscii-network.crt'>Download the certificate</a></p>"
+            "<p>Before trusting it, compare its SHA-256 fingerprint, in the certificate's details on the phone, with"
+            " the one <code>gramscii-network phone</code> prints on the computer. They must be identical:</p>"
+            f"<p><code>{fingerprint(self.agent.me.root)}</code></p>"
+            "<p>iPhone: allow the download, install it in Settings, General, VPN and device management, then turn on"
+            " full trust in General, About, Certificate trust settings. Android: Settings, Security, Encryption and"
+            " credentials, Install a certificate, CA certificate.</p>"
+            f"<p>Then open <code>https://{html.escape(request.host.rsplit(':', 1)[0])}:"
+            f"{self.agent.settings.phone_port}</code>.</p></body></html>"
+        )
+        return web.Response(text=body, content_type="text/html")
+
+    async def certificate(self, request: web.Request) -> web.Response:
+        der = x509.load_pem_x509_certificate((self.agent.me.root / "network.pem").read_bytes()).public_bytes(
+            serialization.Encoding.DER
+        )
+        return web.Response(
+            body=der,
+            content_type="application/x-x509-ca-cert",
+            headers={"Content-Disposition": "attachment; filename=gramscii-network.crt"},
+        )
+
+    # The web app.
+
+    async def app_file(self, request: web.Request) -> web.StreamResponse:
+        path = APP / request.match_info.get("name", "index.html")
+        if not (APP / "index.html").is_file():
+            return error(503, "the web app is not built: run web/build.sh in the repository", "not_built")
+        if path.parent != APP or path.suffix not in TYPES or not path.is_file():
+            return error(404, "no such file", "not_found")
+        return web.FileResponse(path, headers={"Content-Type": TYPES[path.suffix], "Cache-Control": "no-cache"})
+
+    # Pairing.
+
+    async def pair(self, request: web.Request) -> web.Response:
+        """A step of pairing, forwarded to the invitation open on this computer, which asks its owner."""
+        invitation = self.agent.me.root / INVITATION
+        if not invitation.exists():
+            return error(409, "no invitation is open on this computer: run `gramscii-network invite` there", "closed")
+        port = json.loads(invitation.read_text())["port"]
+        try:
+            async with self.agent.session.post(
+                f"http://127.0.0.1:{port}/{request.match_info['step']}",
+                data=await request.read(),
+                headers={"Content-Type": "application/json"},
+                timeout=ClientTimeout(total=pairing.WINDOW + 30),
+            ) as answer:
+                body = await answer.json()
+                if answer.status != 200:
+                    return error(answer.status, body["error"], "pairing")
+                return web.json_response(body)
+        except (ClientError, TimeoutError):
+            return error(409, "the invitation on this computer has closed", "closed")
+
+    # Sessions.
+
+    async def challenge(self, request: web.Request) -> web.Response:
+        now = time.monotonic()
+        self.challenges = {key: until for key, until in self.challenges.items() if until > now}
+        self.sessions = {key: held for key, held in self.sessions.items() if held[1] > now}
+        challenge = base64.b64encode(secrets.token_bytes(32)).decode()
+        self.challenges[challenge] = now + CHALLENGE
+        return web.json_response({"challenge": challenge})
+
+    async def session(self, request: web.Request) -> web.Response:
+        """A phone proves itself by signing a challenge (ECDSA P-256, SHA-256, DER) with the key the manifest declares
+        for it; it gets a token for SESSION seconds."""
+        data = await request.json()
+        device, challenge, signature = data.get("device"), data.get("challenge"), data.get("signature")
+        until = self.challenges.pop(challenge, 0) if isinstance(challenge, str) else 0
+        if until < time.monotonic():
+            return error(403, "the challenge is unknown or expired: ask for a new one", "forbidden")
+        self.agent.reread_manifest()  # an invitation on this computer may have just declared the phone
+        entry = self.agent.manifest.get(device) if isinstance(device, str) else None
+        if entry is None or entry.revoked is not None or entry.kind != "phone":
+            return error(403, "the network admits no such phone: pair it again", "not_admitted")
+        public = x509.load_pem_x509_certificate(entry.certificate.encode()).public_key()
+        try:
+            public.verify(
+                base64.b64decode(signature, validate=True), base64.b64decode(challenge), ec.ECDSA(hashes.SHA256())
+            )
+        except (InvalidSignature, TypeError, ValueError):
+            return error(403, "the signature does not match this phone's key", "forbidden")
+        token = secrets.token_urlsafe(32)
+        self.sessions[token] = (device, time.monotonic() + SESSION)
+        return web.json_response({"token": token, "network": self.agent.me.network, "name": entry.name})
+
+    @web.middleware
+    async def signed_in(self, request: web.Request, handler) -> web.StreamResponse:
+        """Every /phone/ request but the two that open a session carries a session's token."""
+        if not request.path.startswith("/phone/") or request.path in ("/phone/challenge", "/phone/session"):
+            return await handler(request)
+        device, until = self.sessions.get(request.headers.get("Authorization", "").removeprefix("Bearer "), ("", 0))
+        if until < time.monotonic() or not self.agent.manifest.admits(device):
+            return error(401, "this phone has no open session: open a new one", "unauthorized")
+        request[PHONE] = device
+        return await handler(request)
+
+    async def report(self, request: web.Request) -> web.Response:
+        """What a phone could hold: its storage quota, its memory, the WebAssembly memory it could take, its GPU."""
+        device = request[PHONE]
+        try:
+            report = _reported(await request.json())
+        except (ValueError, AttributeError) as refusal:
+            return error(400, str(refusal), "invalid_request_error")
+        entry = self.agent.manifest.get(device)
+        if device not in self.reports:
+            log.info("phone %s is online", entry.name)
+        self.reports[device] = {"device": device, "name": entry.name, "kind": "phone", **report}
+        self.reports[device]["seen"] = time.monotonic()
+        return web.json_response({"kept": True})
+
+    # The doors.
+
+    def phone_app(self) -> web.Application:
+        serving = self.agent.serving
+        app = web.Application(client_max_size=64 << 20, middlewares=[self.signed_in])
+        app.router.add_get("/", self.app_file)
+        app.router.add_get("/{name:[A-Za-z0-9_.-]+}", self.app_file)
+        app.router.add_post("/pair/{step:commit|reveal}", self.pair)
+        app.router.add_get("/phone/challenge", self.challenge)
+        app.router.add_post("/phone/session", self.session)
+        app.router.add_post("/phone/report", self.report)
+        app.router.add_get("/phone/network", serving.network)
+        app.router.add_get("/phone/v1/models", serving.models)
+        app.router.add_post("/phone/v1/{tail:.+}", serving.gateway)
+        return app
+
+    def page_app(self) -> web.Application:
+        app = web.Application()
+        app.router.add_get("/", self.page)
+        app.router.add_get("/gramscii-network.crt", self.certificate)
+        return app
+
+    async def open(self, host: str, phone_port: int, certificate_port: int) -> None:
+        """Opens both doors, the phone door with a certificate made now for this computer's current addresses."""
+        await self.close()
+        me = self.agent.me
+        certificate = identity.browser_certificate(me, sorted({*addresses(), "127.0.0.1"}))
+        identity.store(me.root / "browser.pem", certificate.encode(), secret=False)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(me.root / "browser.pem", me.root / "device.key")
+        for app, port, tls in ((self.phone_app(), phone_port, context), (self.page_app(), certificate_port, None)):
+            runner = web.AppRunner(app, access_log=None, shutdown_timeout=1.0)
+            await runner.setup()
+            await web.TCPSite(runner, host, port, ssl_context=tls).start()
+            self.runners.append(runner)
+        self.address = (host, phone_port, certificate_port)
+
+    async def reopen(self) -> None:
+        """Both doors again where they were open, with the network's current key."""
+        if self.address is not None:
+            await self.open(*self.address)
+
+    async def close(self) -> None:
+        for runner in self.runners:
+            await runner.cleanup()
+        self.runners = []

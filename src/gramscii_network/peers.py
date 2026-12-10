@@ -52,9 +52,11 @@ async def rekey(
     me: identity.Identity, session: ClientSession, gone: set[str], answered: list[str], seen: dict[str, Seen]
 ) -> list[str]:
     """Revokes the devices in `gone` in a network without a server, where each of them still holds the network's key:
-    a new key for the devices that stay, handed over TLS to those that `answered`, and installed here. Every other
-    device is revoked too. Returns the devices that took the new key."""
-    stay = {entry.device for entry in manifest.load(me.root).admitted} - gone - {me.device}
+    a new key for the computers that stay, handed over TLS to those that `answered`, and installed here. Every other
+    computer is revoked too. Phones hold no network key: they stay, with certificates under the new key. Returns the
+    devices that took the new key."""
+    computers = {entry.device for entry in manifest.load(me.root).admitted if entry.kind == "computer"}
+    stay = computers - gone - {me.device}
     packages = manifest.rekeyed(me, gone | (stay - set(answered)))
     client = me.context(server=False)
     took = [

@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.2.1** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.3.0** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -11,8 +11,8 @@ The computers of a home, a studio or a company pool their local AI models over t
 Nothing leaves the network: models run on the devices, with [llama.cpp](https://github.com/ggml-org/llama.cpp), and
 requests travel between devices encrypted.
 
-This first release shows that the idea works. It runs on computers; phones are the next step
-([Not in this release](#not-in-this-release)).
+This early release shows that the idea works. It runs on computers, and a phone joins with its browser through a
+web app that a computer of the network serves ([Phones](#phones)).
 
 ## Contents
 
@@ -22,6 +22,7 @@ This first release shows that the idea works. It runs on computers; phones are t
 - [How the plan is made](#how-the-plan-is-made)
 - [Security](#security)
 - [The manifest](#the-manifest)
+- [Phones](#phones)
 - [Install](#install)
 - [Quick start](#quick-start)
 - [Commands](#commands)
@@ -154,6 +155,8 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
   and the requests for them.
 - **The device that answers a request reads it.** Every device of the network must be trusted with the requests
   sent to the models it holds.
+- **A phone's key lives in its browser,** in the page's storage. Whoever can read that browser's data can act as the
+  phone until it is revoked.
 
 **Pairing** works as Bluetooth numeric comparison:
 
@@ -195,6 +198,34 @@ The manifest is the list of the devices the network admits. Every device holds a
     gets a new key. `revoke` lists the devices that will receive it and those that will be revoked too because
     they do not answer, asks for confirmation, then hands the new key to each device over TLS. Each one reopens
     its door with it, and the revoked device reaches nobody.
+
+## Phones
+
+A phone joins with its browser: a computer of the network that can invite serves it a web app, written in Rust and
+compiled to WebAssembly. Nothing is installed from a store. In a network with a server, that computer is the server.
+
+- **Once: the network's certificate.** The app is served over HTTPS with a certificate signed by the network's key,
+  which a phone does not trust until it installs it. `gramscii-network phone` prints the address of a plain page that
+  hands out the certificate, and the certificate's SHA-256 fingerprint. On the phone, open the page, install the
+  certificate, and trust it only if the fingerprint in its details is the one the computer printed:
+  - iPhone: allow the download, install it in Settings, General, VPN and device management, then turn on full trust
+    in General, About, Certificate trust settings;
+  - Android: Settings, Security, Encryption and credentials, Install a certificate, CA certificate.
+- **Pairing.** Run `gramscii-network invite` on the computer, open `https://<computer>:8472` on the phone, give the
+  phone a name and compare the six digits, as for a computer. The manifest declares it as a `phone`.
+- **A phone never holds the network's key,** with a server or without: it cannot invite or revoke. It keeps only its
+  own P-256 key, made in the browser, which never leaves it.
+- **Each visit opens a session.** The phone signs a challenge from the computer with its key. The computer checks the
+  signature with the certificate the manifest declares for that phone and opens a session for 12 hours. A revoked
+  phone loses its session at once.
+- **What a phone does.** It sees the computers, what they hold and the phones online. It asks the network's models,
+  and the answer appears as it is written. It reports what it could hold, measured in the browser: the storage the
+  browser grants the page, the memory, the WebAssembly memory a page may take, and the GPU the browser offers.
+  Models do not run on phones yet: these reports measure that next step.
+- **A phone uses the computer it paired with.** The browser keeps the phone's key for that page's address only:
+  clearing the site's data means pairing again.
+- **A new network key.** When a network without a server gets a new key, phones stay admitted, and each installs the
+  network's new certificate as the first time.
 
 ## Install
 
@@ -249,6 +280,7 @@ server. Where devices cannot find each other's announcements, `invite` prints th
 | `invite` | Opens an invitation for one new device, for 3 minutes. |
 | `join [--address host:port]` | Joins the network that invited this device. |
 | `start` | Runs this device in the network until stopped. |
+| `phone` | Shows how to add a phone: the certificate page, the certificate's fingerprint and the app's address ([Phones](#phones)). |
 | `devices` | Lists the devices the manifest admits, which are online, and those revoked. |
 | `revoke <device> [--yes]` | Takes a device out of the network, by id or by name ([The manifest](#the-manifest)). |
 | `status` | Shows the devices, the plan and the models without room. When the device is not running, it shows what fits here alone. |
@@ -314,6 +346,8 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 | `peer_port` | `8470` | the TLS door other devices reach |
 | `gateway_port` | `8471` | the gateway for this device's apps, on `127.0.0.1` |
 | `llama_server` | `"llama-server"` | the llama-server program |
+| `phone_port` | `8472` | the HTTPS door that serves phones the web app, on computers that can invite |
+| `certificate_port` | `8473` | the plain page that hands phones the network's certificate |
 
 ## What a device keeps on disk
 
@@ -325,6 +359,8 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 | `device.pem`, `device.key` | this device's certificate and private key (mode 600) |
 | `catalogue.json` | this device's copy of the catalogue |
 | `manifest.json` | this device's copy of the manifest |
+| `browser.pem` | the phone door's certificate, made at each start for this computer's addresses |
+| `invitation.json` | the port of the open invitation, while `invite` runs, for phones to pair through the phone door |
 | `settings.toml` | the settings above |
 | `models/` | the model files, each with a `.sha256` mark once checked |
 | `logs/` | one llama-server log per model |
@@ -352,13 +388,30 @@ certificate they declared; any other gets 403 `not_admitted`.
 | `POST /register` | the server | takes a member's state, answers with the devices, the plan, the catalogue and the manifest |
 | `GET /files/<file>` | the server | a model file; 503 while the server is still fetching it |
 
+**Phone door**, HTTPS on port 8472, on computers that can invite, with a certificate signed by the network's key.
+Every `/phone/` request but `/phone/challenge` and `/phone/session` carries `Authorization: Bearer <token>`; without a
+valid one it gets 401.
+
+| Request | Answer |
+|---|---|
+| `GET /` and the app's files | the web app |
+| `POST /pair/commit`, `POST /pair/reveal` | pairing, passed to the open invitation; 409 `closed` when there is none |
+| `GET /phone/challenge` | a challenge, valid once for 60 seconds |
+| `POST /phone/session` | `{device, challenge, signature}`, the signature ECDSA P-256 SHA-256 in DER and base64: a token for 12 hours |
+| `POST /phone/report` | what the phone could hold |
+| `GET /phone/network` | the gateway's `/network`, with the phones online |
+| `GET /phone/v1/models`, `POST /phone/v1/...` | the gateway, for the phone |
+
+**Certificate page**, plain HTTP on port 8473: `GET /` explains the steps and shows the fingerprint,
+`GET /gramscii-network.crt` is the network's certificate.
+
 **How catalogue copies merge.** Without a server, each catalogue entry carries the moment it was added or removed.
 Copies merge entry by entry and the latest change wins, so every device ends with the same catalogue whatever the
 order of the exchanges.
 
 ## Not in this release
 
-- **Phones and browsers.** A phone does not join yet.
+- **Models on phones.** A phone uses the network's models and reports what it could hold, but runs none.
 - **Models split over several files.**
 - **Windows.**
 - **Measured speed.** The plan weighs memory, disk and the kind of accelerator, not measured speed.
@@ -368,7 +421,13 @@ order of the exchanges.
 ```bash
 uv run pytest -q
 uvx ruff check src tests
+web/build.sh            # the phone app, into src/gramscii_network/web
+cd web && cargo test    # the phone's pairing, against the values the computer's tests hold
 ```
+
+The phone app needs Rust with the `wasm32-unknown-unknown` target, and `wasm-bindgen-cli` at the version
+`web/Cargo.lock` names (`cargo install wasm-bindgen-cli --version <it> --locked`). A package refuses to build
+without the app.
 
 The tests start real agents on loopback with a stand-in for llama-server and a stand-in for Hugging Face serving tiny
 files with real sha256 digests. They cover:
@@ -379,6 +438,7 @@ files with real sha256 digests. They cover:
 - catalogue and manifest merging;
 - revoking a device, with a server and without one, where the new key reaches only the devices that answer;
 - the server's registration and file mirror;
+- phones: pairing through the phone door, sessions and their refusals, revocation, reports and the gateway;
 - the plan.
 
 The code, one file for each job, under `src/gramscii_network/`:
@@ -393,12 +453,23 @@ The code, one file for each job, under `src/gramscii_network/`:
 | `manifest.py` | the manifest: entries, signatures, merging, revocation, a new key |
 | `identity.py` | the network's key, this device's certificate and settings |
 | `pairing.py` | pairing with six digits |
+| `phones.py` | the phone door: the web app, pairing for phones, sessions, reports, the certificate page |
 | `discovery.py` | announcements on the local network |
 | `catalogue.py` | the catalogue, and the checks on entries other devices share |
 | `hub.py` | finding models on Hugging Face and pinning them |
 | `placement.py` | the plan: which device holds which model |
 | `hardware.py` | the memory, disk and accelerator of this device |
 | `backend.py` | the model files and the llama-server processes that serve them |
+
+The phone app, under `web/src/`:
+
+| File | Job |
+|---|---|
+| `pairing.rs` | pairing, the same as `pairing.py` |
+| `phone.rs` | the phone's own key, kept by the browser, and its signature |
+| `door.rs` | requests to the phone door, sessions, answers read as they stream |
+| `capacity.rs` | what the phone could hold, measured in the browser |
+| `views/` | the screens: pairing, the network, the conversation with a model |
 
 ## License
 

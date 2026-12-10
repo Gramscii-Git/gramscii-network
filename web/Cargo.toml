@@ -1,0 +1,31 @@
+[package]
+name = "gramscii-network-web"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+description = "The phone's side of gramscii-network: a web app in the phone's browser"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aes-gcm = "0.11"
+base64 = "0.23"
+getrandom = { version = "0.4", features = ["wasm_js"] }
+hkdf = "0.13"
+leptos = { version = "0.8", features = ["csr"] }
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Storage", "Window", "Navigator", "StorageManager", "StorageEstimate", "Request", "RequestInit", "Response", "Headers", "ReadableStream", "ReadableStreamDefaultReader"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1

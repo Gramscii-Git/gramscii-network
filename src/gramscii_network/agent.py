@@ -21,6 +21,7 @@ from .backend import Downloading, Files, Servers
 from .discovery import SERVICE, Announcer, Seen, addresses
 from .door import Door
 from .peers import Peer
+from .phones import Phones
 from .placement import Device, Plan, plan
 from .serving import Serving
 
@@ -71,6 +72,7 @@ class Agent:
         self.session: ClientSession | None = None
         self.serving = Serving(self)
         self.door = Door(self)
+        self.phones = Phones(self)
         self.announcer: Announcer | None = None
         self.keys = asyncio.Lock()
         self.refused: set[str] = set()  # devices already reported as not admitted
@@ -171,6 +173,7 @@ class Agent:
             self.client_ssl = self.me.context(server=False)
             self.reread_manifest()
             await self.door.reopen()
+            await self.phones.reopen()
             if self.announcer is not None:
                 await self.announce()
             log.info("the network has a new key: this device's door reopened with it")
@@ -376,6 +379,7 @@ class Agent:
         if self.announcer is not None:
             await self.announcer.stop()
         await self.door.close()
+        await self.phones.close()
 
 
 async def _site(app: web.Application, host: str, port: int) -> web.AppRunner:
@@ -399,6 +403,8 @@ async def run(root) -> None:
         raise SystemExit(f"{str(refusal).capitalize()}.") from None
     gateway = await _site(agent.serving.app(), "127.0.0.1", settings.gateway_port)
     await agent.door.open("0.0.0.0", settings.peer_port)
+    if me.invites:
+        await agent.phones.open("0.0.0.0", settings.phone_port, settings.certificate_port)
     await agent.announce()
     tasks = [asyncio.create_task(job) for job in (agent.watch(), agent.fetch(), servers.reap())]
     kind = {"mesh": "without a server", "server": "as its server", "member": "with a server"}[me.role]
