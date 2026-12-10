@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.3.0** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.4.0** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -83,31 +83,42 @@ devices:
    | NVIDIA | the graphics card's memory minus 1 GB |
    | Processor only | memory minus the owner's reserve |
 
-   The owner's reserve is 6 GB or a quarter of memory, whichever is larger. Disk for models is the free disk, plus
-   the model files already there, minus 10 GB that always stay free. `max_memory_gb` lowers the memory further.
+   The owner's reserve is 6 GB or a quarter of memory, whichever is larger. Disk for models is the disk free now,
+   plus what the model files already take, a download under way included, minus 10 GB that always stay free.
+   `max_memory_gb` lowers the memory further. On NVIDIA, the graphics card's memory the owner's programs take now is
+   left to them.
 2. **Find** the other devices: by their announcements without a server, from the server with one.
 3. **Plan** which models it keeps ([How the plan is made](#how-the-plan-is-made)).
 4. **Download** the models of its share that it does not hold yet, one at a time. Each file is pinned to a
-   repository revision and kept only if its sha256 matches the catalogue.
+   repository revision and kept only if its sha256 matches the catalogue. An interrupted download goes on from
+   where it stopped.
 5. **Serve.**
    - **Its own apps**, on `127.0.0.1` only.
-   - **The other devices**, through its door, when its owner lets it lend.
+   - **The other devices**, through its door, when its owner lets it lend ([Settings](#settings)). A request it took
+     always finishes; while its owner is busy, it takes no new one.
    - **Models load on demand.** A model starts in llama-server on its first request and leaves memory after 5
      minutes without one.
-   - **When memory runs short**, the least recently used idle model makes room.
+   - **When memory runs short**, the least recently used idle model makes room. A model still loading counts as in
+     use, and one start at a time takes memory, so two models asked at once never load beyond the budget.
+   - **When it cannot answer**, because it has no memory free for the model now, or another device declines, the
+     request goes to the next free device that holds the model.
 
 ## How the plan is made
 
 The plan is a pure function of the devices' budgets and the catalogue. Every device that runs it on the same facts
 gets the same plan, which is why a network without a server needs no one in charge.
 
-1. **One home for every model.** Models are taken in catalogue order, the earliest added first. Each goes to the
-   device with the **least** free memory that still fits it, among the devices that lend. Devices with an
-   accelerator come before devices with only a processor. Choosing the smallest room that fits keeps the large
-   rooms free for the large models.
+1. **One home for every model.** Models are taken in catalogue order, the earliest added first. Each goes, among
+   the devices that lend, to one that already has its file, so no file travels again; among those, or else among
+   all, to the device with the **least** free memory that still fits it. Devices with an accelerator come before
+   devices with only a processor. Choosing the smallest room that fits keeps the large rooms free for the large
+   models.
 2. **Copies with what is left.** Every device fills its remaining room with copies of the smallest models, so that
    frequent small work, such as embeddings, is answered by the device that asks.
 3. **Models with no room anywhere** are listed as such by `status`.
+
+**A device that leaves keeps its place for 30 minutes,** a laptop gone to sleep for instance: nothing is asked of
+it meanwhile, and no other device downloads its models. Past that, its models find another home.
 
 A model needs about its file size × 1.2 + 0.5 GB of memory when loaded: weights, the cache of its context and
 llama.cpp's buffers.
@@ -135,8 +146,10 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
 - **The network's key.** Without a server every device holds it, so any device can invite. With a server only the
   server holds it, so no member can pass for the server.
 - **The gateway** listens on `127.0.0.1` only: other machines reach a device only through its TLS door.
-- **Every device is declared.** A device's door answers only the devices the [manifest](#the-manifest) admits,
-  each showing the very certificate it was given when it paired.
+- **Every device is declared.** A device's door answers only the computers the [manifest](#the-manifest) admits,
+  each showing the very certificate it was given when it paired. A phone reaches only the phone door.
+- **A new network key needs the current one.** A device installs a new network key only if the holder of the
+  current one endorsed it.
 - **Each device speaks only for itself.** What a device says of itself, and its registration with a server, are
   believed only for the device its certificate names.
 - **A shared catalogue reaches only model files.** An entry that comes from another device is kept only if:
@@ -156,7 +169,10 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
 - **The device that answers a request reads it.** Every device of the network must be trusted with the requests
   sent to the models it holds.
 - **A phone's key lives in its browser,** in the page's storage. Whoever can read that browser's data can act as the
-  phone until it is revoked.
+  phone until it is revoked: see the network and ask its models, nothing more.
+- **The certificate a phone installs** is its computer's own, not the network's key, and it cannot vouch for a site
+  on the internet. Whoever stole its key from that computer could still pass for a server on a private address of
+  the network the phone is on. When that computer leaves the network, remove its certificate from the phones.
 
 **Pairing** works as Bluetooth numeric comparison:
 
@@ -204,9 +220,11 @@ The manifest is the list of the devices the network admits. Every device holds a
 A phone joins with its browser: a computer of the network that can invite serves it a web app, written in Rust and
 compiled to WebAssembly. Nothing is installed from a store. In a network with a server, that computer is the server.
 
-- **Once: the network's certificate.** The app is served over HTTPS with a certificate signed by the network's key,
-  which a phone does not trust until it installs it. `gramscii-network phone` prints the address of a plain page that
-  hands out the certificate, and the certificate's SHA-256 fingerprint. On the phone, open the page, install the
+- **Once: the computer's certificate for phones.** The app is served over HTTPS, with a certificate the phone does
+  not trust until it installs the computer's certificate for phones. That certificate is the computer's own: its key
+  never leaves the computer and is not the network's key. Its name constraints let it vouch only for the network's
+  device names and for private addresses, never for a site on the internet. `gramscii-network phone` prints the
+  address of a plain page that hands it out, and its SHA-256 fingerprint. On the phone, open the page, install the
   certificate, and trust it only if the fingerprint in its details is the one the computer printed:
   - iPhone: allow the download, install it in Settings, General, VPN and device management, then turn on full trust
     in General, About, Certificate trust settings;
@@ -224,8 +242,9 @@ compiled to WebAssembly. Nothing is installed from a store. In a network with a 
   Models do not run on phones yet: these reports measure that next step.
 - **A phone uses the computer it paired with.** The browser keeps the phone's key for that page's address only:
   clearing the site's data means pairing again.
-- **A new network key.** When a network without a server gets a new key, phones stay admitted, and each installs the
-  network's new certificate as the first time.
+- **A phone reaches only the phone door.** The door between computers refuses it, so a phone cannot lend, register
+  with a server or hand over a network key.
+- **A new network key.** When a network without a server gets a new key, phones stay admitted and install nothing.
 
 ## Install
 
@@ -236,36 +255,40 @@ Requirements:
 - llama.cpp's `llama-server` on the `PATH`: `brew install llama.cpp` on a Mac, or a
   [release](https://github.com/ggml-org/llama.cpp/releases) on Linux.
 
+Install the package of the latest release, which carries the phone app already built:
+
 ```bash
-git clone https://github.com/Gramscii-Git/gramscii-network.git
-cd gramscii-network
-uv sync
-uv run gramscii-network --version
+gh release download v0.4.0 -R Gramscii-Git/gramscii-network -p '*.whl'   # the repository is private for now
+uv tool install ./gramscii_network-0.4.0-py3-none-any.whl
+gramscii-network --version
 ```
+
+From a copy of the code, `uv sync` installs it to run with `uv run gramscii-network`; the phone app is then built
+apart ([Development](#development)), and until it is, `start` says so and phones get an error.
 
 ## Quick start
 
 **Without a server**, on the first device:
 
 ```bash
-uv run gramscii-network create home
-uv run gramscii-network search gemma                       # find open GGUF models on Hugging Face
-uv run gramscii-network add ggml-org/gemma-4-E2B-it-GGUF --file gemma-4-E2B-it-Q4_0.gguf --name gemma-4-e2b
-uv run gramscii-network invite                             # opens an invitation for 3 minutes
+gramscii-network create home
+gramscii-network search gemma                       # find open GGUF models on Hugging Face
+gramscii-network add ggml-org/gemma-4-E2B-it-GGUF --file gemma-4-E2B-it-Q4_0.gguf --name gemma-4-e2b
+gramscii-network invite                             # opens an invitation for 3 minutes
 ```
 
 On each new device, on the same network:
 
 ```bash
-uv run gramscii-network join                               # finds the invitation and shows the six digits
+gramscii-network join                               # finds the invitation and shows the six digits
 ```
 
 Then on every device:
 
 ```bash
-uv run gramscii-network start
-uv run gramscii-network status                             # in another terminal: devices, plan, models
-uv run gramscii-network devices                            # the devices the manifest admits
+gramscii-network start
+gramscii-network status                             # in another terminal: devices, plan, models
+gramscii-network devices                            # the devices the manifest admits
 ```
 
 **With a server**, the same steps, with `create office --server` on the server. Add models and invite devices from the
@@ -310,7 +333,7 @@ The catalogue starts **empty**: the network serves only the models its owners ad
 - **One file per model:** models split over several files are not supported yet.
 
 ```bash
-uv run gramscii-network add Qwen/Qwen3-Embedding-0.6B-GGUF --file Qwen3-Embedding-0.6B-Q8_0.gguf \
+gramscii-network add Qwen/Qwen3-Embedding-0.6B-GGUF --file Qwen3-Embedding-0.6B-Q8_0.gguf \
     --name qwen3-embedding --arg=--embedding
 ```
 
@@ -340,14 +363,14 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `lend` | `"when-free"` | `when-free` lends while the processor is below 70% busy; `always`; `never`, which only uses the network and is no model's only home |
+| `lend` | `"when-free"` | `when-free` takes requests from the network while the owner's programs keep the processor and the accelerator below 70% busy, this device's own models left out; `always`; `never`, which only uses the network and is no model's only home |
 | `download` | `true` | `false` keeps only the files already here |
 | `max_memory_gb` | none | a ceiling on the memory for models |
 | `peer_port` | `8470` | the TLS door other devices reach |
 | `gateway_port` | `8471` | the gateway for this device's apps, on `127.0.0.1` |
 | `llama_server` | `"llama-server"` | the llama-server program |
 | `phone_port` | `8472` | the HTTPS door that serves phones the web app, on computers that can invite |
-| `certificate_port` | `8473` | the plain page that hands phones the network's certificate |
+| `certificate_port` | `8473` | the plain page that hands phones this computer's certificate for phones |
 
 ## What a device keeps on disk
 
@@ -359,7 +382,8 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 | `device.pem`, `device.key` | this device's certificate and private key (mode 600) |
 | `catalogue.json` | this device's copy of the catalogue |
 | `manifest.json` | this device's copy of the manifest |
-| `browser.pem` | the phone door's certificate, made at each start for this computer's addresses |
+| `phones.pem`, `phones.key` | the certificate phones install and its key (mode 600), on a computer that serves phones |
+| `browser.pem` | the phone door's certificate, signed with `phones.key` at each start for this computer's addresses |
 | `invitation.json` | the port of the open invitation, while `invite` runs, for phones to pair through the phone door |
 | `settings.toml` | the settings above |
 | `models/` | the model files, each with a `.sha256` mark once checked |
@@ -375,8 +399,8 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 | `POST /v1/...` | the request answered by this device or a free device holding the model |
 | `GET /network` | the devices, the plan and the models without room, as `status` shows them |
 
-**Door**, TLS with both sides' certificates, on port 8470. It answers only devices the manifest admits, with the
-certificate they declared; any other gets 403 `not_admitted`.
+**Door**, TLS with both sides' certificates, on port 8470. It answers only computers the manifest admits, with the
+certificate they declared; any other device, phones included, gets 403 `not_admitted`.
 
 | Request | Who serves it | Answer |
 |---|---|---|
@@ -384,11 +408,11 @@ certificate they declared; any other gets 403 `not_admitted`.
 | `POST /v1/...` | every device | a request for a model it holds, refused while it does not lend |
 | `GET /catalogue` | devices without a server | its copy of the catalogue, for merging |
 | `GET /manifest` | devices without a server | its copy of the manifest, for merging |
-| `POST /rekey` | devices without a server | a new network key from the device that revoked another: installed if its certificate is for this device's own key and the new manifest admits this device |
+| `POST /rekey` | devices without a server | a new network key from the device that revoked another: installed if the current network key endorsed it, its certificate is for this device's own key and the new manifest admits this device |
 | `POST /register` | the server | takes a member's state, answers with the devices, the plan, the catalogue and the manifest |
 | `GET /files/<file>` | the server | a model file; 503 while the server is still fetching it |
 
-**Phone door**, HTTPS on port 8472, on computers that can invite, with a certificate signed by the network's key.
+**Phone door**, HTTPS on port 8472, on computers that can invite, with a certificate signed by `phones.key`.
 Every `/phone/` request but `/phone/challenge` and `/phone/session` carries `Authorization: Bearer <token>`; without a
 valid one it gets 401.
 
@@ -403,7 +427,7 @@ valid one it gets 401.
 | `GET /phone/v1/models`, `POST /phone/v1/...` | the gateway, for the phone |
 
 **Certificate page**, plain HTTP on port 8473: `GET /` explains the steps and shows the fingerprint,
-`GET /gramscii-network.crt` is the network's certificate.
+`GET /gramscii-network.crt` is the certificate for phones, `phones.pem`.
 
 **How catalogue copies merge.** Without a server, each catalogue entry carries the moment it was added or removed.
 Copies merge entry by entry and the latest change wins, so every device ends with the same catalogue whatever the
@@ -438,7 +462,13 @@ files with real sha256 digests. They cover:
 - catalogue and manifest merging;
 - revoking a device, with a server and without one, where the new key reaches only the devices that answer;
 - the server's registration and file mirror;
-- phones: pairing through the phone door, sessions and their refusals, revocation, reports and the gateway;
+- phones: pairing through the phone door, sessions and their refusals, revocation, reports and the gateway, the
+  refusal at the door between computers, and a certificate for phones that a site on the internet cannot use;
+- memory: one start at a time, a model still loading counted as in use, the owner's graphics card memory left;
+- the gateway passing a request on when a device has no memory or declines;
+- the owner's load without the device's own models, and how busy the accelerator is;
+- disk read as it is now, interrupted downloads that go on, a device away for a while;
+- a device whose work fails stops and says why;
 - the plan.
 
 The code, one file for each job, under `src/gramscii_network/`:

@@ -1,6 +1,7 @@
 """Phones: a phone, played here by Python with the phone's own protocol, pairs through the phone door of a real agent
 and uses the network through it."""
 
+import asyncio
 import base64
 import datetime
 import ipaddress
@@ -25,7 +26,7 @@ class Phone:
         self.node = node
         self.key, self.public = identity.device_key()
         self.base = f"https://127.0.0.1:{node.settings.phone_port}"
-        self.trust = ssl.create_default_context(cafile=node.me.root / "network.pem")
+        self.trust = ssl.create_default_context(cafile=node.me.root / "phones.pem")  # the certificate it installed
         self.device: str | None = None
         self.token: str | None = None
 
@@ -143,8 +144,10 @@ async def test_a_phone_asks_the_network_s_models_and_reports_what_it_could_hold(
 async def test_the_phone_door_certificate_names_this_computer_and_lasts_what_phones_accept(home):
     node, _ = home
     certificate = x509.load_pem_x509_certificate((node.me.root / "browser.pem").read_bytes())
-    authority = x509.load_pem_x509_certificate((node.me.root / "network.pem").read_bytes())
+    authority = x509.load_pem_x509_certificate((node.me.root / "phones.pem").read_bytes())
     certificate.verify_directly_issued_by(authority)
+    network = x509.load_pem_x509_certificate((node.me.root / "network.pem").read_bytes())
+    assert authority.public_key().public_numbers() != network.public_key().public_numbers()
     names = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert ipaddress.ip_address("127.0.0.1") in names.get_values_for_type(x509.IPAddress)
     usage = certificate.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
@@ -153,7 +156,65 @@ async def test_the_phone_door_certificate_names_this_computer_and_lasts_what_pho
     assert lasts <= datetime.timedelta(days=398)
 
 
-async def test_the_certificate_page_hands_out_the_network_certificate_and_its_fingerprint(home):
+async def test_the_certificate_phones_install_cannot_vouch_for_a_site_on_the_internet(home, tmp_path):
+    node, _ = home
+    authority, key = identity.phone_authority(node.me)
+    server_key = ec.generate_private_key(ec.SECP256R1())
+    now = datetime.datetime.now(datetime.UTC)
+    forged = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "bank.example")]))
+        .issuer_name(authority.subject)
+        .public_key(server_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("bank.example")]), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key()), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    (tmp_path / "forged.pem").write_text(identity.pem(forged))
+    (tmp_path / "forged.key").write_bytes(identity.key_pem(server_key))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(tmp_path / "forged.pem", tmp_path / "forged.key")
+    server = await asyncio.start_server(lambda reader, writer: writer.close(), "127.0.0.1", 0, ssl=context)
+    port = server.sockets[0].getsockname()[1]
+    phone_trust = ssl.create_default_context(cafile=node.me.root / "phones.pem")
+    try:
+        with pytest.raises(ssl.SSLCertVerificationError, match="name constraint|permitted subtree"):
+            await asyncio.open_connection("127.0.0.1", port, ssl=phone_trust, server_hostname="bank.example")
+    finally:
+        server.close()
+
+
+async def test_a_phone_is_refused_at_the_door_between_computers(home, tmp_path):
+    node, _ = home
+    phone = Phone(node)
+    bundle = await phone.pair()
+    (tmp_path / "phone.pem").write_text(bundle["device_certificate"])
+    (tmp_path / "phone.key").write_bytes(identity.key_pem(phone.key))
+    client = ssl.create_default_context(cafile=node.me.root / "network.pem")
+    client.load_cert_chain(tmp_path / "phone.pem", tmp_path / "phone.key")
+    door = f"https://127.0.0.1:{node.port}"
+    async with ClientSession() as session:
+        for method, path in (("GET", "/state"), ("POST", "/rekey"), ("POST", "/v1/embeddings")):
+            options = {"ssl": client, "server_hostname": identity.hostname(node.me.device), "json": {}}
+            async with session.request(method, door + path, **options) as response:
+                assert response.status == 403, path
+
+
+async def test_a_new_network_key_not_endorsed_by_the_current_one_is_refused(tmp_path):
+    first = created(tmp_path / "a", "home")
+    second = paired(tmp_path / "b", first, None)
+    package = manifest.rekeyed(first, set())[second.device]
+    stranger = ec.generate_private_key(ec.SECP256R1())
+    forged = stranger.sign(package["network"].encode(), ec.ECDSA(hashes.SHA256()))
+    with pytest.raises(ValueError, match="not endorsed"):
+        manifest.install(second, package | {"endorsement": base64.b64encode(forged).decode()})
+    assert manifest.install(second, package).admits(second.device)
+
+
+async def test_the_certificate_page_hands_out_the_certificate_for_phones_and_its_fingerprint(home):
     node, _ = home
     base = f"http://127.0.0.1:{node.settings.certificate_port}"
     async with ClientSession() as session:
@@ -164,7 +225,7 @@ async def test_the_certificate_page_hands_out_the_network_certificate_and_its_fi
             kind = response.headers["Content-Type"]
     assert phones.fingerprint(node.me.root) in page
     assert kind == "application/x-x509-ca-cert"
-    assert der == x509.load_pem_x509_certificate((node.me.root / "network.pem").read_bytes()).public_bytes(
+    assert der == x509.load_pem_x509_certificate((node.me.root / "phones.pem").read_bytes()).public_bytes(
         serialization.Encoding.DER
     )
 
@@ -175,20 +236,18 @@ async def test_a_phone_stays_when_the_network_gets_a_new_key_though_it_cannot_an
     phone = paired(tmp_path / "p", first, None, name="Telefono", kind="phone")
     gone = paired(tmp_path / "c", first, None)
     assert not (tmp_path / "p" / "network.key").exists()
+    assert phone.device not in manifest.rekeyed(first, set())  # no package, so never the network's key
     async with ClientSession() as session:
         assert await peers.rekey(first, session, {gone.device}, [], {}) == []
     held = manifest.load(first.root)
     assert held.admits(phone.device) and not held.admits(gone.device) and not held.admits(away.device)
 
 
-async def test_after_a_new_network_key_the_phone_door_answers_under_it(home):
+async def test_after_a_new_network_key_a_phone_signs_in_without_installing_anything(home):
     node, _ = home
     phone = Phone(node)
     await phone.pair()
     async with ClientSession() as session:
         await peers.rekey(node.me, session, set(), [], {})
     await node.agent.rekeyed()
-    certificate = x509.load_pem_x509_certificate((node.me.root / "browser.pem").read_bytes())
-    certificate.verify_directly_issued_by(x509.load_pem_x509_certificate((node.me.root / "network.pem").read_bytes()))
-    phone.trust = ssl.create_default_context(cafile=node.me.root / "network.pem")  # the certificate installed again
     assert await phone.sign_in() == 200

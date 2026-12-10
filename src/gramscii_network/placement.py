@@ -16,6 +16,7 @@ class Device:
     memory: int  # memory budget for models, bytes
     disk: int  # disk budget for model files, bytes
     lends: bool = True  # false when the owner never lends: the device keeps copies for itself only
+    ready: frozenset[str] = frozenset()  # the models whose files are already here
 
 
 @dataclass(frozen=True)
@@ -25,9 +26,10 @@ class Plan:
 
 
 def plan(devices: list[Device], models: tuple[Model, ...]) -> Plan:
-    """First every model, earliest in the catalogue first, gets one home: the lending device with the least room
-    that still fits it, so the large rooms stay free for the large models. Then every device fills what room is
-    left with copies of the smallest models, which keeps frequent small work on the device that asks for it."""
+    """First every model, earliest in the catalogue first, gets one home: a lending device that already has its file,
+    so no file travels again, and among those or else among all, the one with the least room that still fits it, so
+    the large rooms stay free for the large models. Then every device fills what room is left with copies of the
+    smallest models, which keeps frequent small work on the device that asks for it."""
     free = {device.id: [device.memory, device.disk] for device in devices}
     holds: dict[str, set[str]] = {device.id: set() for device in devices}
 
@@ -45,7 +47,18 @@ def plan(devices: list[Device], models: tuple[Model, ...]) -> Plan:
         if not rooms:
             homeless.append(model.name)
             continue
-        put(min(rooms, key=lambda device: (RANK[device.accelerator], free[device.id][0], device.id)), model)
+        put(
+            min(
+                rooms,
+                key=lambda device: (
+                    model.name not in device.ready,
+                    RANK[device.accelerator],
+                    free[device.id][0],
+                    device.id,
+                ),
+            ),
+            model,
+        )
     for device in sorted(devices, key=lambda device: device.id):
         for model in sorted(models, key=lambda model: (model.memory, model.name)):
             if model.name not in holds[device.id] and fits(device, model):

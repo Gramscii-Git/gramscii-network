@@ -1,7 +1,7 @@
-"""The peer door: the TLS door the other devices of the network reach. It answers only the devices the manifest
-admits, each showing the certificate it declares, and serves what this device's role offers them: on every device its
-state and the models it lends; without a server its catalogue, its manifest and a new network key; on the server,
-registrations and model files."""
+"""The peer door: the TLS door the other computers of the network reach. It answers only the computers the manifest
+admits, each showing the certificate it declares (phones reach the phone door, phones.py), and serves what this
+device's role offers them: on every device its state and the models it lends; without a server its catalogue, its
+manifest and a new network key; on the server, registrations and model files."""
 
 import logging
 from typing import TYPE_CHECKING
@@ -33,7 +33,7 @@ class Door:
 
     @web.middleware
     async def admitted(self, request: web.Request, handler) -> web.StreamResponse:
-        """The door answers only a device the manifest admits, showing the certificate it declared."""
+        """The door answers only a computer the manifest admits, showing the certificate it declared."""
         agent = self.agent
         ssl_object = request.transport.get_extra_info("ssl_object") if request.transport else None
         if ssl_object is None:
@@ -44,6 +44,11 @@ class Door:
         shown = manifest.fingerprint(der)
         if device is not None and not agent.manifest.admits(device, shown):
             agent.reread_manifest()  # an invitation on this device may have just declared it
+        entry = agent.manifest.get(device) if device is not None else None
+        if entry is not None and entry.kind != "computer":
+            # A phone reaches only the phone door: here it could lend, register or hand over a network key.
+            log.warning("phone %s tried the door between computers, from %s: refused", entry.name, request.remote)
+            return error(403, "only computers reach this door", "not_admitted")
         if device is not None and agent.manifest.adoptable(device, certificate):
             if device not in self.waiting:
                 self.waiting.add(device)

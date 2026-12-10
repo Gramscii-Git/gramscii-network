@@ -1,9 +1,9 @@
 """The doors a phone's browser reaches, on a computer that holds the network's key. A phone holds no network key and
 shows no certificate in TLS, so:
 
-- the certificate page, plain HTTP, hands out the network's certificate, which the phone installs once after
-  comparing its fingerprint with the one `gramscii-network phone` prints on the computer;
-- the phone door, HTTPS with a certificate the network's key signs for this computer's addresses
+- the certificate page, plain HTTP, hands out this computer's certificate for phones (identity.phone_authority),
+  which the phone installs once after comparing its fingerprint with the one `gramscii-network phone` prints;
+- the phone door, HTTPS with a certificate signed by it for this computer's addresses
   (identity.browser_certificate), serves the web app (built from the repository's web/ folder into web/ here),
   forwards pairing to the invitation `gramscii-network invite` opened on this computer, and answers a phone that
   opened a session by signing a challenge with its own key, the one the manifest declares for it.
@@ -47,8 +47,8 @@ PHONE = web.RequestKey("phone", str)  # the phone a request comes from
 
 
 def fingerprint(root: Path) -> str:
-    """The network certificate's SHA-256 fingerprint, as a phone shows it in the certificate's details."""
-    der = x509.load_pem_x509_certificate((root / "network.pem").read_bytes()).public_bytes(serialization.Encoding.DER)
+    """The SHA-256 fingerprint of the certificate phones install, as a phone shows it in the certificate's details."""
+    der = x509.load_pem_x509_certificate((root / "phones.pem").read_bytes()).public_bytes(serialization.Encoding.DER)
     return " ".join(f"{byte:02X}" for byte in hashlib.sha256(der).digest())
 
 
@@ -74,7 +74,6 @@ class Phones:
         self.sessions: dict[str, tuple[str, float]] = {}  # token -> phone, until when
         self.reports: dict[str, dict] = {}  # phone -> its last report, with when it came
         self.runners: list[web.AppRunner] = []
-        self.address: tuple[str, int, int] | None = None
 
     def online(self) -> list[dict]:
         """The phones that reported in the last ONLINE seconds and the manifest still admits."""
@@ -92,11 +91,12 @@ class Phones:
         body = (
             "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-            f"<title>{name}: the network's certificate</title>"
+            f"<title>{name}: the certificate for phones</title>"
             "<style>body { font-family: system-ui, sans-serif; max-width: 34rem; margin: 2rem auto; padding: 0 1rem }"
             " code { overflow-wrap: anywhere }</style></head><body>"
             f"<h1>Network {name}</h1>"
-            "<p>Install the network's certificate once, so this phone can trust the computers of the network.</p>"
+            "<p>Install this computer's certificate once, so this phone can trust it. It vouches only for this"
+            " network's devices on private addresses, never for a site on the internet.</p>"
             "<p><a href='/gramscii-network.crt'>Download the certificate</a></p>"
             "<p>Before trusting it, compare its SHA-256 fingerprint, in the certificate's details on the phone, with"
             " the one <code>gramscii-network phone</code> prints on the computer. They must be identical:</p>"
@@ -110,7 +110,7 @@ class Phones:
         return web.Response(text=body, content_type="text/html")
 
     async def certificate(self, request: web.Request) -> web.Response:
-        der = x509.load_pem_x509_certificate((self.agent.me.root / "network.pem").read_bytes()).public_bytes(
+        der = x509.load_pem_x509_certificate((self.agent.me.root / "phones.pem").read_bytes()).public_bytes(
             serialization.Encoding.DER
         )
         return web.Response(
@@ -121,9 +121,13 @@ class Phones:
 
     # The web app.
 
+    @staticmethod
+    def built() -> bool:
+        return (APP / "index.html").is_file()
+
     async def app_file(self, request: web.Request) -> web.StreamResponse:
         path = APP / request.match_info.get("name", "index.html")
-        if not (APP / "index.html").is_file():
+        if not self.built():
             return error(503, "the web app is not built: run web/build.sh in the repository", "not_built")
         if path.parent != APP or path.suffix not in TYPES or not path.is_file():
             return error(404, "no such file", "not_found")
@@ -245,12 +249,6 @@ class Phones:
             await runner.setup()
             await web.TCPSite(runner, host, port, ssl_context=tls).start()
             self.runners.append(runner)
-        self.address = (host, phone_port, certificate_port)
-
-    async def reopen(self) -> None:
-        """Both doors again where they were open, with the network's current key."""
-        if self.address is not None:
-            await self.open(*self.address)
 
     async def close(self) -> None:
         for runner in self.runners:

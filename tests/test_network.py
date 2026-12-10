@@ -1,13 +1,17 @@
 """A network without a server: real agents on loopback, TLS between them, the stand-in llama-server."""
 
+import asyncio
 import ssl
 
+import psutil
 import pytest
 from aiohttp import ClientConnectorError, ClientOSError, ClientSession, ServerDisconnectedError
-from conftest import Node, created, joined_before_manifests, paired, signed_long_ago, tiny_model
+from conftest import WEIGHTS, Node, created, free_port, joined_before_manifests, paired, signed_long_ago, tiny_model
 
-from gramscii_network import catalogue, identity, manifest, peers
+from gramscii_network import agent, catalogue, hardware, identity, manifest, peers, phones
+from gramscii_network.backend import Busy
 from gramscii_network.discovery import Seen
+from gramscii_network.hardware import GIB
 
 
 @pytest.fixture
@@ -44,6 +48,42 @@ async def test_a_device_with_the_model_answers_itself(mesh):
     assert (await a.ask("tiny"))[:2] == (200, "Mac A")
 
 
+async def test_a_device_without_memory_for_its_own_model_now_asks_the_network(mesh, monkeypatch):
+    a, b, tiny = mesh
+    await a.agent.download(tiny)
+    await b.agent.download(tiny)
+    await a.agent._mesh_round()
+
+    async def no_room(model):
+        raise Busy(model.name)
+
+    monkeypatch.setattr(a.servers, "acquire", no_room)
+    assert (await a.ask("tiny"))[:2] == (200, "Mac B")
+
+
+async def test_a_device_that_declines_passes_the_request_to_the_next_one(tmp_path, fake_hub, monkeypatch):
+    tiny = await tiny_model("tiny", "tiny-Q4_K_M.gguf")
+    first = created(tmp_path / "a", "home")
+    others = [paired(tmp_path / name, first, None) for name in ("b", "c")]
+    for me in (first, *others):
+        catalogue.save(me.root, catalogue.Catalogue(()).put(tiny))
+    a = await Node(first, "Mac A").start()
+    lenders = [await Node(me, f"Mac {name}").start() for me, name in zip(others, "BC", strict=True)]
+    try:
+        for node in lenders:
+            a.agent.seen(node.me.device, Seen(node.me.device, ("127.0.0.1",), node.port))
+            await node.agent.download(tiny)
+        await a.agent._mesh_round()
+        asked_first = a.agent.serving._lenders(tiny)[0].seen.device
+        declining = next(node for node in lenders if node.me.device == asked_first)
+        answering = next(node for node in lenders if node is not declining)
+        monkeypatch.setattr(declining.agent, "lending", lambda: False)  # its owner got busy after it said it lends
+        assert (await a.ask("tiny"))[:2] == (200, answering.agent.machine.name)
+    finally:
+        for node in (a, *lenders):
+            await node.close()
+
+
 async def test_a_device_that_does_not_lend_is_not_asked(tmp_path, fake_hub):
     tiny = await tiny_model("tiny", "tiny-Q4_K_M.gguf")
     first = created(tmp_path / "a", "home")
@@ -67,6 +107,69 @@ async def test_a_model_outside_the_catalogue_is_refused(mesh):
     a, _, _ = mesh
     status, _, body = await a.ask("somebody-elses-model")
     assert status == 404 and body["error"]["type"] == "model_not_found"
+
+
+async def test_the_disk_budget_stays_the_same_while_a_model_fills_the_disk(mesh):
+    a, _, tiny = mesh
+    before = a.agent.device().disk
+    a.files.partial(tiny).write_bytes(WEIGHTS[tiny.file][:100])  # a download under way
+    assert a.agent.device().disk == before
+    await a.agent.download(tiny)
+    assert a.files.ready(tiny) and a.agent.device().disk == before
+
+
+async def test_an_interrupted_download_goes_on_from_where_it_stopped(mesh, fake_hub):
+    a, _, tiny = mesh
+    half = len(WEIGHTS[tiny.file]) // 2
+    a.files.partial(tiny).write_bytes(WEIGHTS[tiny.file][:half])
+    await a.agent.download(tiny)
+    assert a.files.ready(tiny) and fake_hub == [f"{tiny.file} from {half}"]
+
+
+async def test_a_device_lends_while_its_owner_leaves_it_free_whatever_its_own_models_take(tmp_path, monkeypatch):
+    node = await Node(created(tmp_path / "a", "home"), "Mac A", lend="when-free").start()
+    try:
+        monkeypatch.setattr(psutil, "cpu_count", lambda: 10)
+        monkeypatch.setattr(psutil, "cpu_percent", lambda interval=None: 90.0)
+        monkeypatch.setattr(hardware, "gpu_use", lambda accelerator, own: (5.0, 0))
+        monkeypatch.setattr(node.servers, "cpu", lambda: 850.0)  # its llama-servers take 85 of the 90 percent
+        await node.agent.measure()
+        assert node.agent.lending()
+        monkeypatch.setattr(node.servers, "cpu", lambda: 0.0)  # the 90 percent is the owner's
+        await node.agent.measure()
+        assert not node.agent.lending()
+        monkeypatch.setattr(psutil, "cpu_percent", lambda interval=None: 10.0)
+        monkeypatch.setattr(hardware, "gpu_use", lambda accelerator, own: (95.0, 7 * GIB))  # a render on the GPU
+        await node.agent.measure()
+        assert not node.agent.lending() and node.servers.owner_memory == 7 * GIB
+    finally:
+        await node.close()
+
+
+async def test_a_device_whose_work_fails_stops_and_says_why(tmp_path, monkeypatch, caplog):
+    me = created(tmp_path / "a", "home")
+    settings = (me.root / "settings.toml").read_text()
+    for name, default in (
+        ("peer_port", 8470),
+        ("gateway_port", 8471),
+        ("phone_port", 8472),
+        ("certificate_port", 8473),
+    ):
+        settings = settings.replace(f"{name} = {default}", f"{name} = {free_port()}")
+    (me.root / "settings.toml").write_text(settings)
+
+    async def broken(self):
+        raise RuntimeError("the network view broke")
+
+    async def quiet(self):
+        return None
+
+    monkeypatch.setattr(agent.Agent, "watch", broken)
+    monkeypatch.setattr(agent.Agent, "announce", quiet)
+    monkeypatch.setattr(phones.Phones, "built", staticmethod(lambda: False))  # a copy of the code without the app
+    with pytest.raises(SystemExit, match="the network view broke"):
+        await asyncio.wait_for(agent.run(me.root), 30)
+    assert "the phone app is not built" in caplog.text
 
 
 async def test_a_model_added_on_one_device_reaches_the_other_and_both_plan_the_same(mesh, fake_hub):

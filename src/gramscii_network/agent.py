@@ -29,7 +29,8 @@ log = logging.getLogger("gramscii-network")
 
 POLL = 5  # seconds between two rounds of reading the network
 MISSES = 3  # rounds without news after which a device counts as unreachable
-BUSY_LOAD = 70  # processor percent above which a "when-free" device stops lending
+AWAY = 1800  # seconds a device that left keeps its place in the plan, so a short sleep moves no model file
+BUSY_LOAD = 70  # percent of the processor, or of the accelerator, the owner takes above which "when-free" stops lending
 RETRY = 600  # seconds before a failed download is tried again
 PREPARING = 30  # seconds before asking again for a file the server is still fetching
 
@@ -63,7 +64,9 @@ class Agent:
         self.manifest = manifest.load(me.root)
         self.stamps = {name: self._stamp(name) for name in ("catalogue.json", "manifest.json", "network.pem")}
         self.peers: dict[str, Peer] = {}
-        self.load = 0.0
+        self.last: dict[str, tuple[dict, float]] = {}  # device -> its last state and when it gave it
+        self.load = 0.0  # processor percent the owner's programs take, this device's llama-servers left out
+        self.gpu_load = 0.0  # accelerator percent, as last read while no request of the network ran here
         self.plan = Plan({}, ())
         self.waiting: dict[str, float] = {}  # model name -> when its download may be tried again
         self.mirroring: set[str] = set()
@@ -83,17 +86,30 @@ class Agent:
         return [model.name for model in self.catalogue.models if self.files.ready(model)]
 
     def lending(self) -> bool:
+        """Whether this device takes new requests from the network now. Requests it took always finish; a
+        "when-free" device takes none while its owner keeps the processor or the accelerator busy."""
         if self.settings.lend == "never":
             return False
-        return self.settings.lend == "always" or self.load < BUSY_LOAD or self.servers.active > 0
+        return self.settings.lend == "always" or (self.load < BUSY_LOAD and self.gpu_load < BUSY_LOAD)
+
+    async def measure(self) -> None:
+        """How busy the owner keeps this device: the processor without this device's llama-servers, the accelerator
+        while none of them works for the network, and on NVIDIA the accelerator memory the owner's programs take."""
+        ours = self.servers.cpu() / (psutil.cpu_count() or 1)
+        self.load = max(0.0, psutil.cpu_percent(interval=None) - ours)
+        busy, owner_memory = await asyncio.to_thread(hardware.gpu_use, self.machine.accelerator, self.servers.pids())
+        self.servers.owner_memory = owner_memory
+        if busy is not None and self.servers.active == 0:
+            self.gpu_load = busy
 
     def device(self) -> Device:
         return Device(
             self.me.device,
             self.machine.accelerator,
             hardware.memory_budget(self.machine, self.settings.max_memory),
-            hardware.disk_budget(self.machine, self.files.held(self.catalogue.models)),
+            hardware.disk_budget(hardware.disk_free(self.files.root), self.files.held(self.catalogue.models)),
             self.settings.lend != "never",
+            frozenset(self.ready()),
         )
 
     def state(self) -> dict:
@@ -173,7 +189,6 @@ class Agent:
             self.client_ssl = self.me.context(server=False)
             self.reread_manifest()
             await self.door.reopen()
-            await self.phones.reopen()
             if self.announcer is not None:
                 await self.announce()
             log.info("the network has a new key: this device's door reopened with it")
@@ -207,13 +222,35 @@ class Agent:
     async def _call(self, seen: Seen, method: str, path: str, **options):
         return await peers.call(self.session, self.client_ssl, seen, method, path, **options)
 
+    def away(self) -> dict[str, dict]:
+        """The devices that left less than AWAY seconds ago, with the last state each gave: they keep their place in
+        the plan, though nothing is asked of them."""
+        now = time.monotonic()
+        self.last = {device: last for device, last in self.last.items() if now - last[1] < AWAY}
+        live = {device for device, peer in self.peers.items() if peer.state}
+        return {
+            device: state
+            for device, (state, _) in self.last.items()
+            if device not in live and self.manifest.admits(device)
+        }
+
     def replan(self) -> None:
-        devices = [self.device()]
+        now = time.monotonic()
         for peer in self.peers.values():
-            state = peer.state
-            if state and state["catalogue"] == self.catalogue.digest:
+            if peer.state:
+                self.last[peer.state["device"]] = (peer.state, now)
+        devices = [self.device()]
+        for state in [*(peer.state for peer in self.peers.values() if peer.state), *self.away().values()]:
+            if state["catalogue"] == self.catalogue.digest:
                 devices.append(
-                    Device(state["device"], state["accelerator"], state["memory"], state["disk"], state["lends"])
+                    Device(
+                        state["device"],
+                        state["accelerator"],
+                        state["memory"],
+                        state["disk"],
+                        state["lends"],
+                        frozenset(state["ready"]),
+                    )
                 )
         self._take(plan(devices, self.catalogue.models))
 
@@ -312,7 +349,7 @@ class Agent:
     async def watch(self) -> None:
         psutil.cpu_percent(interval=None)
         while True:
-            self.load = psutil.cpu_percent(interval=None)
+            await self.measure()
             await self._refresh()
             if self.me.role == "member":
                 await self._member_round()
@@ -393,7 +430,7 @@ async def run(root) -> None:
     me = identity.load(root)
     settings = identity.settings(root)
     files = Files(root / "models")
-    machine = hardware.detect(files.root)
+    machine = hardware.detect()
     servers = Servers(files, hardware.memory_budget(machine, settings.max_memory), settings.llama_server, root / "logs")
     agent = Agent(me, settings, machine, files, servers)
     agent.session = ClientSession()
@@ -405,6 +442,8 @@ async def run(root) -> None:
     await agent.door.open("0.0.0.0", settings.peer_port)
     if me.invites:
         await agent.phones.open("0.0.0.0", settings.phone_port, settings.certificate_port)
+        if not agent.phones.built():
+            log.warning("the phone app is not built, so phones get an error: run web/build.sh, or install the package")
     await agent.announce()
     tasks = [asyncio.create_task(job) for job in (agent.watch(), agent.fetch(), servers.reap())]
     kind = {"mesh": "without a server", "server": "as its server", "member": "with a server"}[me.role]
@@ -419,10 +458,17 @@ async def run(root) -> None:
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
-    await stop.wait()
-    for task in tasks:
+    stopping = asyncio.create_task(stop.wait())
+    done, _ = await asyncio.wait([stopping, *tasks], return_when=asyncio.FIRST_COMPLETED)
+    for task in [stopping, *tasks]:
         task.cancel()
     await agent.close()
     await servers.close()
     await gateway.cleanup()
     await agent.session.close()
+    # The jobs run for ever: one that ended failed, and a device that no longer reads the network must not stay up.
+    failed = [task for task in done if task is not stopping]
+    if failed:
+        error = failed[0].exception()
+        log.error("gramscii-network stopped", exc_info=error)
+        raise SystemExit(f"gramscii-network stopped because of an error: {error!r}")

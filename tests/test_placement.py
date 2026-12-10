@@ -74,11 +74,19 @@ def test_an_empty_catalogue_gives_an_empty_plan():
 
 
 def test_budgets_leave_the_owner_room():
-    mac16 = Hardware("m", 16 * GIB, "metal", 16 * GIB * 2 // 3, 0)
+    mac16 = Hardware("m", 16 * GIB, "metal", 16 * GIB * 2 // 3)
     assert memory_budget(mac16, None) == 10 * GIB  # 16 GiB minus the 6 GiB always left to the owner
-    mac64 = Hardware("m", 64 * GIB, "metal", 48 * GIB, 0)
+    mac64 = Hardware("m", 64 * GIB, "metal", 48 * GIB)
     assert memory_budget(mac64, None) == 48 * GIB
     assert memory_budget(mac64, 20 * GIB) == 20 * GIB
-    nvidia = Hardware("pc", 32 * GIB, "cuda", 12 * GIB, 0)
+    nvidia = Hardware("pc", 32 * GIB, "cuda", 12 * GIB)
     assert memory_budget(nvidia, None) == 11 * GIB
-    assert disk_budget(Hardware("m", 0, "metal", 0, 30 * GIB), 5 * GIB) == 25 * GIB
+    assert disk_budget(30 * GIB, 5 * GIB) == 25 * GIB
+
+
+def test_a_model_stays_with_a_device_that_already_has_its_file():
+    models = _models(6, 6)  # 7.7 GiB each once loaded: one per device
+    roomy, tight = Device("roomy", "metal", 12 * GIB, 100 * GIB), Device("tight", "metal", 8 * GIB, 100 * GIB)
+    assert plan([roomy, tight], models).holds == {"roomy": ("m1",), "tight": ("m0",)}  # the least room that fits
+    holder = Device("roomy", "metal", 12 * GIB, 100 * GIB, ready=frozenset({"m0"}))
+    assert plan([holder, tight], models).holds == {"roomy": ("m0",), "tight": ("m1",)}  # no file travels

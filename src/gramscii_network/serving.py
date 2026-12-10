@@ -1,7 +1,9 @@
-"""How this device answers a request for a model: from itself when it holds the model, otherwise, through the
-gateway, from a free device that does. The gateway listens on 127.0.0.1 only, for the apps of this device; the
-requests of other devices arrive through the peer door, which hands them to `lend`."""
+"""How this device answers a request for a model: from itself when it holds the model and has the memory for it,
+otherwise, through the gateway, from a free device that holds it. A device that refuses before answering, because it
+is busy or no longer holds the model, passes the request to the next one. The gateway listens on 127.0.0.1 only, for
+the apps of this device; the requests of other devices arrive through the peer door, which hands them to `lend`."""
 
+import json
 import logging
 from typing import TYPE_CHECKING
 
@@ -23,13 +25,28 @@ def error(status: int, message: str, kind: str) -> web.Response:
     return web.json_response({"error": {"message": message, "type": kind}}, status=status)
 
 
+DECLINED = ("busy", "model_not_found")  # the refusals of `lend`, given before any work on the request
+
+
+class Declined(Exception):
+    """A device refused a request before answering it."""
+
+
+def _refusal(body: bytes) -> str | None:
+    try:
+        return json.loads(body)["error"]["type"]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 class Serving:
     def __init__(self, agent: "Agent"):
         self.agent = agent
 
     async def _relay(
-        self, request: web.Request, url: str, body: bytes, answered_by: str, **options
+        self, request: web.Request, url: str, body: bytes, answered_by: str, declinable: bool = False, **options
     ) -> web.StreamResponse:
+        """The answer from `url`, streamed as it comes. With `declinable`, a refusal of `lend` raises Declined."""
         async with self.agent.session.post(
             url,
             data=body,
@@ -37,6 +54,11 @@ class Serving:
             timeout=ClientTimeout(total=None, sock_connect=10, sock_read=600),
             **options,
         ) as upstream:
+            if declinable and upstream.status in (404, 503):
+                refused = await upstream.read()
+                if _refusal(refused) in DECLINED:
+                    raise Declined(answered_by)
+                return web.Response(status=upstream.status, body=refused, content_type=upstream.content_type)
             response = web.StreamResponse(
                 status=upstream.status,
                 headers={
@@ -51,11 +73,9 @@ class Serving:
             return response
 
     async def _serve_here(self, request: web.Request, model: catalogue.Model, body: bytes) -> web.StreamResponse:
+        """The answer of this device's own llama-server; raises Busy when it has no memory for the model now."""
         agent = self.agent
-        try:
-            url = await agent.servers.acquire(model)
-        except Busy:
-            return error(503, f"{agent.machine.name} has no free memory for {model.name} now", "busy")
+        url = await agent.servers.acquire(model)
         try:
             return await self._relay(request, f"{url}/v1/{request.match_info['tail']}", body, agent.machine.name)
         finally:
@@ -82,7 +102,10 @@ class Serving:
         if refusal:
             return refusal
         if self.agent.files.ready(model):
-            return await self._serve_here(request, model, body)
+            try:
+                return await self._serve_here(request, model, body)
+            except Busy:
+                log.info("no free memory here for %s now: asking the network", model.name)
         for peer in self._lenders(model):
             for address in peer.seen.addresses:
                 try:
@@ -91,11 +114,15 @@ class Serving:
                         f"https://{address}:{peer.seen.port}/v1/{request.match_info['tail']}",
                         body,
                         peer.state["name"],
+                        declinable=True,
                         ssl=self.agent.client_ssl,
                         server_hostname=identity.hostname(peer.seen.device),
                     )
                 except ClientConnectorError as failure:
                     log.warning("%s did not answer for %s: %s", peer.state["name"], model.name, failure)
+                except Declined:
+                    log.info("%s declined %s: asking the next device", peer.state["name"], model.name)
+                    break
         return error(503, f"no free device on the network holds {model.name} now", "unavailable")
 
     async def lend(self, request: web.Request) -> web.StreamResponse:
@@ -108,7 +135,10 @@ class Serving:
             return error(404, f"{agent.machine.name} does not hold {model.name}", "model_not_found")
         if not agent.lending():
             return error(503, f"{agent.machine.name} is busy with its owner's work", "busy")
-        return await self._serve_here(request, model, body)
+        try:
+            return await self._serve_here(request, model, body)
+        except Busy:
+            return error(503, f"{agent.machine.name} has no free memory for {model.name} now", "busy")
 
     async def models(self, request: web.Request) -> web.Response:
         agent = self.agent
@@ -131,13 +161,17 @@ class Serving:
     async def network(self, request: web.Request) -> web.Response:
         agent = self.agent
         known = [peer.state for peer in agent.peers.values() if peer.state]
-        names = {agent.me.device: agent.machine.name} | {state["device"]: state["name"] for state in known}
+        away = agent.away()
+        names = {agent.me.device: agent.machine.name} | {
+            state["device"]: state["name"] for state in [*known, *away.values()]
+        }
         return web.json_response(
             {
                 "network": agent.me.network,
                 "role": agent.me.role,
                 "devices": [agent.state(), *known],
                 "unreachable": sorted(device for device, peer in agent.peers.items() if not peer.state),
+                "away": sorted(state["name"] for state in away.values()),
                 "plan": [
                     {"device": device, "name": names.get(device, "?"), "models": list(models)}
                     for device, models in sorted(agent.plan.holds.items())

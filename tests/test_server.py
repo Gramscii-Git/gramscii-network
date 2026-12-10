@@ -68,11 +68,15 @@ async def test_requests_go_from_member_to_member(office):
     assert (status, device) == (200, "Mac B") and body["weights"] == tiny.file
 
 
-async def test_a_member_leaves_the_plan_when_it_stops_registering(office, monkeypatch):
+async def test_a_member_that_stops_registering_keeps_its_place_for_a_while_then_leaves_the_plan(office, monkeypatch):
     server, (a, b), _ = office
     await _round(server, [a, b])
     assert b.me.device in server.agent.plan.holds
     monkeypatch.setattr("gramscii_network.agent.MISSES", 0)
+    server.agent._server_round()
+    assert server.agent.plan.holds.keys() == {server.me.device, a.me.device, b.me.device}  # asleep for a moment
+    assert server.agent.peers == {}  # and asked nothing meanwhile
+    monkeypatch.setattr("gramscii_network.agent.AWAY", 0)
     server.agent._server_round()
     assert server.agent.plan.holds.keys() == {server.me.device}
 

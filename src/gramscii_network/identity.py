@@ -29,11 +29,25 @@ download = true
 peer_port = 8470
 gateway_port = 8471
 llama_server = "llama-server"
-# phone_port serves the web app to phones over HTTPS, certificate_port the network's certificate they install first.
+# phone_port serves the web app to phones over HTTPS, certificate_port the certificate for phones they install first.
 phone_port = 8472
 certificate_port = 8473
 """
 BROWSER_DAYS = 365  # how long the phone door's certificate lasts: phones accept at most 398 days
+# Where the certificate phones install may vouch for a server: private and loopback addresses only, never the internet.
+PRIVATE = tuple(
+    ipaddress.ip_network(network)
+    for network in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "fc00::/7",
+        "fe80::/10",
+        "::1/128",
+    )
+)
 
 
 BACKDATE = datetime.timedelta(minutes=5)  # a certificate is valid from this long before it is signed, for slow clocks
@@ -209,10 +223,42 @@ def _certificate(
     return builder.sign(issuer_key, hashes.SHA256())
 
 
+def phone_authority(me: Identity) -> tuple[x509.Certificate, ec.EllipticCurvePrivateKey]:
+    """The certificate phones install to trust this computer's phone door, and its key, which never leaves this
+    computer and is not the network's: a phone trusts one computer, not every holder of the network's key. Its name
+    constraints confine it to the network's device names and to private addresses, so even its key cannot vouch for
+    a site on the internet. Made the first time this computer opens its phone door."""
+    path, key_path = me.root / "phones.pem", me.root / "phones.key"
+    if not path.exists():
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"gramscii-network {me.network}, {me.device}")])
+        now = datetime.datetime.now(datetime.UTC)
+        permitted = [x509.DNSName(SUFFIX.removeprefix(".")), *(x509.IPAddress(network) for network in PRIVATE)]
+        certificate = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - BACKDATE)
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+            .add_extension(x509.NameConstraints(permitted_subtrees=permitted, excluded_subtrees=None), critical=True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+            .sign(key, hashes.SHA256())
+        )
+        store(key_path, key_pem(key), secret=True)
+        store(path, pem(certificate).encode(), secret=False)
+    certificate = x509.load_pem_x509_certificate(path.read_bytes())
+    return certificate, serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+
+
 def browser_certificate(me: Identity, addresses: list[str]) -> str:
-    """A certificate for this device's own key that a phone's browser accepts once the network's certificate is
-    installed on it: it names this device's addresses, serves TLS only and lasts BROWSER_DAYS. PEM."""
-    authority, authority_key = me.authority()
+    """A certificate for this device's own key that a phone's browser accepts once this computer's certificate for
+    phones is installed on it (phone_authority): it names this device's addresses, serves TLS only and lasts
+    BROWSER_DAYS. PEM."""
+    authority, authority_key = phone_authority(me)
     own = serialization.load_pem_private_key((me.root / "device.key").read_bytes(), password=None).public_key()
     now = datetime.datetime.now(datetime.UTC)
     names = [x509.DNSName(hostname(me.device)), *(x509.IPAddress(ipaddress.ip_address(a)) for a in addresses)]

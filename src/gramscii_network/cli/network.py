@@ -35,12 +35,11 @@ def running(root) -> dict | None:
 
 def here(root) -> tuple[hardware.Hardware, Device, Files]:
     files = Files(root / "models")
-    machine = hardware.detect(files.root)
+    machine = hardware.detect()
     max_memory = identity.settings(root).max_memory if (root / "settings.toml").exists() else None
     held = files.held(catalogue.load(root).models)
-    own = Device(
-        "this", machine.accelerator, hardware.memory_budget(machine, max_memory), hardware.disk_budget(machine, held)
-    )
+    disk = hardware.disk_budget(hardware.disk_free(files.root), held)
+    own = Device("this", machine.accelerator, hardware.memory_budget(machine, max_memory), disk)
     return machine, own, files
 
 
@@ -53,14 +52,14 @@ def _when(moment: str) -> str:
 def settled(me: identity.Identity) -> manifest.Manifest:
     """This device's manifest, declaring this device first when it was paired before the network had one."""
     try:
-        return manifest.settle(me, hardware.detect(me.root / "models").name)
+        return manifest.settle(me, hardware.machine_name())
     except ValueError as refusal:
         raise SystemExit(f"{str(refusal).capitalize()}.") from None
 
 
 def create(args) -> None:
     root = identity.home()
-    me = manifest.create(root, args.name, args.server, hardware.detect(root / "models").name)
+    me = manifest.create(root, args.name, args.server, hardware.machine_name())
     kind = "with this device as its server" if args.server else "without a server"
     print(f"Network {me.network!r} created on this device, {kind} ({me.root}).")
     print(
@@ -77,7 +76,7 @@ async def invite() -> None:
         raise SystemExit("In a network with a server, new devices are invited from the server.")
     settled(me)
     settings = identity.settings(root)
-    name = hardware.detect(root / "models").name
+    name = hardware.machine_name()
     server = (
         {"device": me.device, "addresses": addresses(), "port": settings.peer_port} if me.role == "server" else None
     )
@@ -138,7 +137,7 @@ async def join(address: str | None) -> None:
         info = found[choice][1]
         host, port = info.parsed_addresses(IPVersion.V4Only)[0], info.port
     key, public = identity.device_key()
-    request = {"key": public, "name": hardware.detect(root / "models").name, "kind": "computer"}
+    request = {"key": public, "name": hardware.machine_name(), "kind": "computer"}
     bundle = await pairing.join(
         f"http://{host}:{port}",
         request,
@@ -155,10 +154,14 @@ def phone(args) -> None:
     me = identity.load(root)
     if not me.invites:
         raise SystemExit("In a network with a server, phones join through the server: run this there.")
+    if not (root / "phones.pem").exists():
+        raise SystemExit(
+            "Start this computer first (`gramscii-network start`): it makes the certificate phones install."
+        )
     settings = identity.settings(root)
     here = (addresses() or ["<this address>"])[0]
     print(f"To add a phone to {me.network!r}, with this computer running (`gramscii-network start`):")
-    print(f"1. On the phone, open http://{here}:{settings.certificate_port} and install the network's certificate.")
+    print(f"1. On the phone, open http://{here}:{settings.certificate_port} and install this computer's certificate.")
     print("   Before trusting it, check that its SHA-256 fingerprint, in its details on the phone, is:")
     print(f"   {phones.fingerprint(root)}")
     print(f"2. Run `gramscii-network invite` here, open https://{here}:{settings.phone_port} on the phone, and pair.")
@@ -228,7 +231,7 @@ async def revoke(named: str, yes: bool) -> None:
         if left:
             print("  Not reachable now, so revoked too, to pair again: " + ", ".join(names[device] for device in left))
         if phones:
-            print("  Phones stay, and each installs the network's new certificate: " + ", ".join(phones))
+            print("  Phones stay: " + ", ".join(phones))
         if not yes:
             answer = await asyncio.to_thread(input, "Go ahead? [y/N] ")
             if answer.strip().lower() not in ("y", "yes"):
@@ -286,6 +289,8 @@ def status(args) -> None:
         print(f"  {device['name']} [{device['device']}], phone: {phone_capacity(device)}")
     if network["unreachable"]:
         print("  unreachable: " + ", ".join(network["unreachable"]))
+    if network["away"]:
+        print("  away, keeping their models in the plan for a while: " + ", ".join(network["away"]))
     print("Plan")
     for entry in network["plan"]:
         print(f"  {entry['name']} [{entry['device']}]: {', '.join(entry['models']) or 'nothing'}")

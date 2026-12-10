@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import psutil
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
 from .catalogue import Model
@@ -46,9 +47,19 @@ class Files:
             and marker.read_text().strip() == model.sha256
         )
 
+    def partial(self, model: Model) -> Path:
+        """Where the file is written while it downloads."""
+        return self.path(model).with_name(model.file + ".part")
+
     def held(self, models: tuple[Model, ...]) -> int:
-        """Bytes of the catalogue's files already on this device."""
-        return sum(model.bytes for model in models if self.ready(model))
+        """Bytes the catalogue's files take on this device, the downloaded part of an unfinished one included."""
+        total = 0
+        for model in models:
+            if self.ready(model):
+                total += model.bytes
+            elif self.partial(model).exists():
+                total += self.partial(model).stat().st_size
+        return total
 
     async def fetch(
         self,
@@ -58,9 +69,9 @@ class Files:
         progress: Callable[[int, int], None] | None = None,
         **options,
     ) -> None:
-        """Downloads the model's file from `url` and keeps it only if its sha256 is the catalogue's."""
-        path = self.path(model)
-        partial = path.with_name(path.name + ".part")
+        """Downloads the model's file from `url` and keeps it only if its sha256 is the catalogue's. An interrupted
+        download goes on from where it stopped, when the source serves the rest alone."""
+        path, partial = self.path(model), self.partial(model)
         with path.with_name(path.name + ".lock").open("w") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -68,22 +79,39 @@ class Files:
                 raise Downloading(model.name) from None
             if self.ready(model):
                 return
-            digest = hashlib.sha256()
-            done = 0
-            async with session.get(url, timeout=ClientTimeout(total=None, sock_read=120), **options) as response:
-                response.raise_for_status()
-                with partial.open("wb") as out:
-                    async for chunk in response.content.iter_chunked(1 << 20):
-                        digest.update(chunk)
-                        out.write(chunk)
-                        done += len(chunk)
-                        if progress:
-                            progress(done, model.bytes)
+            if partial.exists() and partial.stat().st_size > model.bytes:
+                partial.unlink()
+            digest, done = await asyncio.to_thread(_hashed, partial)
+            if done < model.bytes:
+                headers = {"Range": f"bytes={done}-"} if done else {}
+                timeout = ClientTimeout(total=None, sock_read=120)
+                async with session.get(url, headers=headers, timeout=timeout, **options) as response:
+                    response.raise_for_status()
+                    if response.status != 206:  # the whole file came: start again
+                        digest, done = hashlib.sha256(), 0
+                    with partial.open("ab" if done else "wb") as out:
+                        async for chunk in response.content.iter_chunked(1 << 20):
+                            digest.update(chunk)
+                            out.write(chunk)
+                            done += len(chunk)
+                            if progress:
+                                progress(done, model.bytes)
             if digest.hexdigest() != model.sha256:
                 partial.unlink()
                 raise ValueError(f"{model.file}: sha256 {digest.hexdigest()} is not the catalogue's {model.sha256}")
             partial.replace(path)
             path.with_name(path.name + ".sha256").write_text(model.sha256 + "\n")
+
+
+def _hashed(partial: Path) -> tuple["hashlib._Hash", int]:
+    """The sha256 of what an interrupted download already wrote, and its size."""
+    digest, done = hashlib.sha256(), 0
+    if partial.exists():
+        with partial.open("rb") as written:
+            while chunk := written.read(1 << 24):
+                digest.update(chunk)
+                done += len(chunk)
+    return digest, done
 
 
 def _free_port() -> int:
@@ -99,6 +127,7 @@ class Running:
     url: str
     active: int = 0
     used: float = field(default_factory=time.monotonic)
+    meter: psutil.Process | None = None  # measures the processor time this llama-server takes
 
 
 class Servers:
@@ -111,18 +140,35 @@ class Servers:
         self.logs = logs
         self.running: dict[str, Running] = {}
         self.locks: dict[str, asyncio.Lock] = {}
+        self.room = asyncio.Lock()  # one start at a time decides what memory it takes, and takes it
+        self.owner_memory = 0  # accelerator memory the owner's programs take now, where it is apart (agent.measure)
 
     @property
     def active(self) -> int:
         return sum(server.active for server in self.running.values())
 
+    def pids(self) -> set[int]:
+        return {server.process.pid for server in self.running.values()}
+
+    def cpu(self) -> float:
+        """Processor percent the llama-servers took since the last call, 100 for one whole processor."""
+        total = 0.0
+        for server in list(self.running.values()):
+            try:
+                total += server.meter.cpu_percent(None)
+            except psutil.Error:
+                continue
+        return total
+
     async def acquire(self, model: Model) -> str:
-        """The address of a llama-server serving `model`, counted as busy until `release`."""
+        """The address of a llama-server serving `model`, counted as busy until `release`. Raises Busy when the
+        memory it needs is taken by models in use or still loading."""
         async with self.locks.setdefault(model.name, asyncio.Lock()):
             server = self.running.get(model.name)
             if server is None or server.process.returncode is not None:
                 server = await self._start(model)
-            server.active += 1
+            else:
+                server.active += 1
             server.used = time.monotonic()
             return server.url
 
@@ -136,15 +182,27 @@ class Servers:
         def taken() -> int:
             return sum(server.model.memory for server in self.running.values())
 
-        while taken() + model.memory > self.budget:
+        while taken() + model.memory > self.budget - self.owner_memory:
             idle = [server for server in self.running.values() if server.active == 0]
             if not idle:
                 raise Busy(model.name)
             await self._stop(min(idle, key=lambda server: server.used))
 
     async def _start(self, model: Model) -> Running:
-        self.running.pop(model.name, None)
-        await self._make_room(model)
+        """A new llama-server for `model`, counted as busy for the request that asked for it."""
+        async with self.room:
+            self.running.pop(model.name, None)
+            await self._make_room(model)
+            server = await self._spawn(model)
+            self.running[model.name] = server
+        try:
+            await self._loaded(server)
+        except BaseException:
+            await self._stop(server)
+            raise
+        return server
+
+    async def _spawn(self, model: Model) -> Running:
         port = _free_port()
         self.logs.mkdir(parents=True, exist_ok=True)
         with (self.logs / f"{model.name}.log").open("ab") as log:
@@ -165,24 +223,26 @@ class Servers:
                 stdout=log,
                 stderr=log,
             )
-        server = Running(model, process, f"http://127.0.0.1:{port}")
-        self.running[model.name] = server
+        meter = psutil.Process(process.pid)
+        meter.cpu_percent(None)
+        # Busy from the start: while it loads, its memory is taken and neither another start nor the reaper stops it.
+        return Running(model, process, f"http://127.0.0.1:{port}", active=1, meter=meter)
+
+    async def _loaded(self, server: Running) -> None:
         deadline = time.monotonic() + START
         async with ClientSession(timeout=ClientTimeout(total=5)) as session:
             while time.monotonic() < deadline:
-                if process.returncode is not None:
-                    await process.wait()
-                    self.running.pop(model.name, None)
-                    raise RuntimeError(f"llama-server stopped while loading {model.name}: see {log.name}")
+                if server.process.returncode is not None:
+                    log = self.logs / f"{server.model.name}.log"
+                    raise RuntimeError(f"llama-server stopped while loading {server.model.name}: see {log}")
                 try:
                     async with session.get(f"{server.url}/health") as response:
                         if response.status == 200:
-                            return server
+                            return
                 except ClientError:
                     pass
                 await asyncio.sleep(0.5)
-        await self._stop(server)
-        raise RuntimeError(f"{model.name} did not load within {START} seconds")
+        raise RuntimeError(f"{server.model.name} did not load within {START} seconds")
 
     async def _stop(self, server: Running) -> None:
         self.running.pop(server.model.name, None)

@@ -275,10 +275,12 @@ def revoke(me: identity.Identity, device: str) -> Entry:
 
 
 def rekeyed(me: identity.Identity, gone: set[str]) -> dict[str, dict]:
-    """A new network key for the devices that stay, the devices in `gone` revoked: for each device that stays, this
-    one included, what it installs (see `install`)."""
+    """A new network key for the devices that stay, the devices in `gone` revoked: for each computer that stays, this
+    one included, what it installs (see `install`), endorsed with the current key. Phones that stay get certificates
+    under the new key in the manifest, and no package: they never hold the network's key."""
+    _, current = me.authority()
     authority, key = identity.new_authority(me.network)
-    entries, certificates = [], {}
+    entries, certificates, computers = [], {}, set()
     for entry in load(me.root).entries:
         fields = asdict(entry)
         del fields["signature"]
@@ -287,20 +289,34 @@ def rekeyed(me: identity.Identity, gone: set[str]) -> dict[str, dict]:
             fields["certificate"] = certificates[entry.device] = identity.pem(
                 identity.certify(authority, key, entry.device, public)
             )
+            if entry.kind == "computer":
+                computers.add(entry.device)
         elif entry.revoked is None:
             fields["revoked"] = now()
         entries.append(signed(key, **fields))
     network_pem, network_key = identity.pem(authority), identity.key_pem(key).decode()
+    endorsement = base64.b64encode(current.sign(network_pem.encode(), ec.ECDSA(hashes.SHA256()))).decode()
     exported = Manifest(tuple(entries)).export()
     return {
-        device: {"network": network_pem, "key": network_key, "certificate": certificate, "manifest": exported}
-        for device, certificate in certificates.items()
+        device: {
+            "network": network_pem,
+            "endorsement": endorsement,
+            "key": network_key,
+            "certificate": certificates[device],
+            "manifest": exported,
+        }
+        for device in computers
     }
 
 
 def install(me: identity.Identity, package: dict) -> Manifest:
-    """Installs a new network key handed over by `rekeyed`, after checking that the certificate is for this device's
-    own key and that the new manifest admits this device with it."""
+    """Installs a new network key handed over by `rekeyed`, after checking that the holder of the current key endorsed
+    it, that the certificate is for this device's own key and that the new manifest admits this device with it."""
+    current = x509.load_pem_x509_certificate((me.root / "network.pem").read_bytes()).public_key()
+    try:
+        current.verify(base64.b64decode(package["endorsement"]), package["network"].encode(), ec.ECDSA(hashes.SHA256()))
+    except (InvalidSignature, ValueError):
+        raise ValueError("the new network key is not endorsed by the current one") from None
     authority = x509.load_pem_x509_certificate(package["network"].encode())
     network_key = serialization.load_pem_private_key(package["key"].encode(), password=None)
     certificate = x509.load_pem_x509_certificate(package["certificate"].encode())

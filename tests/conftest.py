@@ -12,7 +12,7 @@ import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 
-from gramscii_network import catalogue, hub, identity, manifest
+from gramscii_network import catalogue, hardware, hub, identity, manifest
 from gramscii_network.agent import Agent
 from gramscii_network.backend import Files, Servers
 from gramscii_network.hardware import GIB, Hardware
@@ -64,8 +64,13 @@ async def fake_hub(monkeypatch):
         return web.json_response([*files, {"path": "README.md", "size": 10}])
 
     async def resolve(request):
-        downloads.append(request.match_info["file"])
-        return web.Response(body=WEIGHTS[request.match_info["file"]])
+        name, data = request.match_info["file"], WEIGHTS[request.match_info["file"]]
+        if request.http_range.start:  # the rest of a file, after an interrupted download
+            downloads.append(f"{name} from {request.http_range.start}")
+            headers = {"Content-Range": f"bytes {request.http_range.start}-{len(data) - 1}/{len(data)}"}
+            return web.Response(body=data[request.http_range], status=206, headers=headers)
+        downloads.append(name)
+        return web.Response(body=data)
 
     app = web.Application()
     app.router.add_get("/api/models/{repo:[^/]+/[^/]+}", info)
@@ -81,6 +86,18 @@ async def fake_hub(monkeypatch):
 async def tiny_model(name: str, file: str) -> catalogue.Model:
     async with ClientSession() as session:
         return await hub.resolve(session, "example/tiny-GGUF", file, name, 2048, ())
+
+
+@pytest.fixture(autouse=True)
+def roomy_disk(monkeypatch):
+    """Every device of the tests has 100 GiB free, whatever the disk running them has, less the model files written."""
+
+    def free(path):
+        return 100 * GIB - sum(
+            file.stat().st_size for file in path.glob("*.gguf*") if file.suffix in (".gguf", ".part")
+        )
+
+    monkeypatch.setattr(hardware, "disk_free", free)
 
 
 def free_port() -> int:
@@ -101,7 +118,7 @@ class Node:
             lend, download, None, free_port(), free_port(), str(binary), free_port(), free_port()
         )
         self.files = Files(me.root / "models")
-        machine = Hardware(name, 16 * GIB, "metal", 16 * GIB * 2 // 3, 100 * GIB)
+        machine = Hardware(name, 16 * GIB, "metal", 16 * GIB * 2 // 3)
         self.servers = Servers(self.files, 10 * GIB, str(binary), me.root / "logs")
         self.agent = Agent(me, self.settings, machine, self.files, self.servers)
 
