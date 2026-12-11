@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.7.2** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.7.3** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -310,7 +310,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.7.2/gramscii_network-0.7.2-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.7.3/gramscii_network-0.7.3-py3-none-any.whl
 gramscii-network --version
 ```
 
@@ -383,18 +383,20 @@ The catalogue starts **empty**: the network serves only the models its owners ad
   - with a plain value (letters, digits, `.`, `_`, `-`): `--pooling`, `-fa`/`--flash-attn`,
     `-ctk`/`--cache-type-k`, `-ctv`/`--cache-type-v`, `-np`/`--parallel`, `-b`/`--batch-size`,
     `-ub`/`--ubatch-size`, `--reasoning-format`;
-  - speculative decoding from the n-grams of the context itself, which needs no second model: `--spec-type` with
-    `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod` or `ngram-cache`, several joined by commas, and the
-    sizes `--spec-ngram-mod-n-min`, `--spec-ngram-mod-n-max`, `--spec-ngram-mod-n-match` and
-    `--spec-ngram-{simple,map-k,map-k4v}-{size-n,size-m,min-hits}`, in digits.
+  - speculative decoding: `--spec-type` with any kinds llama.cpp names, several joined by commas, each of
+    lowercase letters and digits joined by single `-`. Some need no second model: the n-grams of the context itself
+    (`ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, `ngram-cache`) or the layers that draft inside the
+    model itself (`draft-mtp`). The sizes `--spec-ngram-mod-n-min`, `--spec-ngram-mod-n-max`,
+    `--spec-ngram-mod-n-match`, `--spec-ngram-{simple,map-k,map-k4v}-{size-n,size-m,min-hits}`,
+    `--spec-draft-n-max` and `--spec-draft-n-min` take digits, `--spec-draft-p-min` a plain value.
 - **`--draft`** gives the model a draft model: a small model of the same family, whose tokens the large one checks
   several at a time, as llama-server's speculative decoding does. Its file is pinned as the model's own, and every
   device that keeps the model keeps both files. `--draft-file` chooses the file when the repository holds several.
-  `add` names the kind `draft-simple` unless an `--arg` names another draft kind of `--spec-type` (`draft-eagle3`,
-  `draft-dflash`, `draft-dflash2`, `draft-dspark`, `draft-lilicorr`), and `--spec-draft-n-max`, `--spec-draft-n-min`
-  and `--spec-draft-p-min` tune it.
+  A draft model goes with a kind named `draft-<name>`: `add` names `draft-simple` unless an `--arg` names another,
+  such as `draft-eagle3`, `draft-dflash` or `draft-mtp` for a model whose drafting layers are in a file of their own.
 - **A device takes a model only if its llama-server knows every option the model's arguments name**, and every kind
-  of `--spec-type` they name, as its help lists them. Options and kinds change between versions of llama.cpp: a device
+  of `--spec-type` they name, as its help lists them. Options and kinds change between versions of llama.cpp, and the
+  catalogue admits a new kind without a new version of this program: a device
   whose llama-server does not know one neither keeps the model nor loads it, and its apps get the model from a device
   that can. `status` shows the version of each device's llama-server and the models it does not know the options of.
 - **One file per model:** models split over several files are not supported yet.
@@ -403,6 +405,7 @@ The catalogue starts **empty**: the network serves only the models its owners ad
 gramscii-network add Qwen/Qwen3-Embedding-0.6B-GGUF --file Qwen3-Embedding-0.6B-Q8_0.gguf \
     --name qwen3-embedding --arg=--embedding
 gramscii-network add <repository> --file <file> --name coder --arg=--spec-type --arg=ngram-mod
+gramscii-network add <repository> --file <file> --name heads --arg=--spec-type --arg=draft-mtp
 gramscii-network add Qwen/Qwen3-1.7B-GGUF --file Qwen3-1.7B-Q8_0.gguf --name qwen3-1.7b \
     --draft Qwen/Qwen3-0.6B-GGUF --draft-file Qwen3-0.6B-Q8_0.gguf
 ```
@@ -560,9 +563,9 @@ files with real sha256 digests. They cover:
   sites, and every door reaching only `/v1/` of llama-server;
 - the version and options of llama-server read at the start, its slots read once a model is loaded, and
   `--cache-ram 0` given only to a llama-server that knows it;
-- speculative decoding from n-grams admitted in the catalogue, a draft model admitted only with one draft kind and a
-  draft kind only with a draft model, and a model whose options or kinds a device's llama-server does not know
-  neither placed on that device nor loaded there;
+- speculative decoding of any kind of llama.cpp's shape admitted in the catalogue and nothing of another shape, a
+  draft model admitted only with a draft kind, the kinds read from a help that lists them as `a,b` or `[a|b]`, and a
+  model whose options or kinds a device's llama-server does not know neither placed on that device nor loaded there;
 - a draft model's file pinned, downloaded from the hub or the server, counted on the disk and in memory, deleted
   with its model, given to llama-server by the device's own path, and a model served only with its draft model's
   file here;

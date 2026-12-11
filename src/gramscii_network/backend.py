@@ -233,15 +233,15 @@ def required(binary: str) -> tuple[str, frozenset[str]]:
 
 def _options(listed: str) -> frozenset[str]:
     """The options a llama-server's help lists, each in the column that begins an entry, less those it says were
-    removed: names in the descriptions are left out. The kinds of speculative decoding it lists beside --spec-type
-    are known as "--spec-type <kind>"."""
+    removed: names in the descriptions are left out. The kinds of speculative decoding it lists beside --spec-type,
+    as "a,b" or "[a|b]", are known as "--spec-type <kind>"."""
     known: set[str] = set()
     for entry in re.split(r"\n(?=-)", listed):
         if entry.startswith("-") and "has been removed" not in entry:
             column = re.split(r" {2,}(?=[^\s-])|\n", entry, maxsplit=1)[0]  # spaces before the description
             known |= set(re.findall(r"(?<![\w-])--?[a-z][a-z0-9-]*", column))
-            if kinds := re.search(rf"(?<![\w-]){SPECULATIVE} ([a-z0-9-]+(?:,[a-z0-9-]+)+)", column):
-                known |= {f"{SPECULATIVE} {kind}" for kind in kinds.group(1).split(",")}
+            if kinds := re.search(rf"(?<![\w-]){SPECULATIVE} \[?([a-z0-9-]+(?:[,|][a-z0-9-]+)+)", column):
+                known |= {f"{SPECULATIVE} {kind}" for kind in re.split(r"[,|]", kinds.group(1))}
     return frozenset(known)
 
 

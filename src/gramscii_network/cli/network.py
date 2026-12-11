@@ -53,7 +53,7 @@ def here(root) -> tuple[hardware.Hardware, Device, Files]:
     max_memory = settings.max_memory if settings else None
     held = files.held(catalogue.load(root).models)
     disk = hardware.disk_budget(hardware.disk_free(files.root), held)
-    options = catalogue.ADMITTED & required(settings.llama_server if settings else "llama-server")[1]
+    options = catalogue.known(required(settings.llama_server if settings else "llama-server")[1])
     own = Device("this", machine.accelerator, hardware.memory_budget(machine, max_memory), disk, options=options)
     return machine, own, files
 

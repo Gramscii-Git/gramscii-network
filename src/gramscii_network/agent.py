@@ -80,7 +80,7 @@ class Agent:
 
     def options(self) -> frozenset[str]:
         """The options a catalogue may carry that this device's llama-server knows."""
-        return catalogue.ADMITTED & self.servers.options
+        return catalogue.known(self.servers.options)
 
     def lending(self) -> bool:
         """Whether this device takes new requests from the network now. Requests it took always finish; a

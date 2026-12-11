@@ -102,8 +102,11 @@ def test_entries_of_another_shape_are_refused_and_nothing_stops():
     assert catalogue.imported(5).entries == catalogue.imported(None).entries == ()
 
 
-def test_speculative_decoding_from_n_grams_is_admitted_and_no_other_kind():
+def test_speculative_decoding_of_any_kind_llama_cpp_may_name_is_admitted_and_nothing_of_another_shape():
     admitted = [
+        ["--spec-type", "draft-mtp"],  # from layers of the model itself: no second file
+        ["--spec-type", "ngram-mod,draft-mtp", "--spec-draft-n-max", "4"],
+        ["--spec-type", "draft-future2"],  # a kind of a later llama.cpp: each device's llama-server decides
         ["--spec-type", "ngram-mod"],
         [
             "--spec-type",
@@ -116,9 +119,12 @@ def test_speculative_decoding_from_n_grams_is_admitted_and_no_other_kind():
         ["--spec-type", "ngram-cache", "--spec-ngram-mod-n-max", "64"],
     ]
     refused = [
-        ["--spec-type", "draft-simple"],  # it needs a draft model's file
-        ["--spec-type", "ngram-mod,draft-eagle3"],
         ["--spec-type", ""],
+        ["--spec-type", "ngram-mod,"],
+        ["--spec-type", "Draft-MTP"],
+        ["--spec-type", "../draft.gguf"],
+        ["--spec-type", "ngram--mod"],
+        ["--spec-type", "a" * 33],
         ["--spec-ngram-mod-n-max", "lots"],
         ["--spec-ngram-mod-n-max", "1e9"],
         ["--draft-max", "16"],  # a name llama-server has removed
@@ -129,7 +135,7 @@ def test_speculative_decoding_from_n_grams_is_admitted_and_no_other_kind():
         assert len(catalogue.imported([_entry(flags=flags)]).models) == 1, flags
     for flags in refused:
         assert catalogue.imported([_entry(flags=flags)]).entries == (), flags
-    model = catalogue.imported([_entry(flags=admitted[1])]).models[0]
+    model = catalogue.imported([_entry(flags=admitted[4])]).models[0]  # n-grams with their sizes
     assert model.options == {
         "--spec-type",
         "--spec-type ngram-simple",
@@ -156,14 +162,15 @@ def test_a_draft_model_is_a_second_file_of_the_entry_named_with_its_kind():
     assert catalogue.imported(catalogue.Catalogue((model,)).export()).models == (model,)
     refused = [
         _entry(draft=draft),  # a draft model without a draft kind
-        _entry(flags=["--spec-type", "draft-simple"]),  # a draft kind without a draft model
-        _entry(flags=["--spec-type", "draft-simple,draft-eagle3"], draft=draft),
+        _entry(flags=["--spec-type", "ngram-mod"], draft=draft),
         _entry(flags=["--spec-type", "draft-simple"], draft={**draft, "url": "http://192.168.0.1/small-Q8_0.gguf"}),
         _entry(flags=["--spec-type", "draft-simple"], draft={**draft, "sha256": "not a digest"}),
         _entry(flags=["--spec-type", "draft-simple"], draft="small-Q8_0.gguf"),
         _entry(flags=["--spec-type", "draft-simple", "--spec-draft-model", "small-Q8_0.gguf"], draft=draft),
     ]
     assert catalogue.imported(refused).entries == ()
+    heads = _entry(name="heads", flags=["--spec-type", "draft-mtp"], draft=draft)  # its layers in a file of their own
+    assert catalogue.imported([heads]).models[0].draft == catalogue.Weights(**draft)
 
 
 async def test_a_draft_model_is_pinned_as_the_model_is(fake_hub):

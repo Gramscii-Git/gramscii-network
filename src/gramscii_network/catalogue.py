@@ -40,11 +40,12 @@ SETTINGS = frozenset(
     }
 )
 VALUE = re.compile(r"[A-Za-z0-9._-]{1,32}")
-# Speculative decoding: drafts taken from n-grams of the context itself, or from a draft model, whose file the entry
-# pins beside the model's own and each device gives llama-server by its own path.
+# Speculative decoding: drafts taken from n-grams of the context itself, from layers of the model itself, or from a
+# draft model, whose file the entry pins beside the model's own and each device gives llama-server by its own path.
+# A kind is any name of llama.cpp's shape: a device takes the model only if its llama-server lists every kind it names.
 SPECULATIVE = "--spec-type"
-NGRAMS = frozenset({"ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache"})
-DRAFTS = frozenset({"draft-simple", "draft-eagle3", "draft-dflash", "draft-dflash2", "draft-dspark", "draft-lilicorr"})
+KIND = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+DRAFTING = "draft-"  # llama.cpp names draft-<name> the kinds that may draft with a draft model
 DRAFT = "--spec-draft-model"
 NUMBERS = frozenset(
     {
@@ -67,9 +68,15 @@ NUMBERS = frozenset(
 )
 NUMBER = re.compile(r"[0-9]{1,9}")
 ARGUMENTS = SWITCHES | SETTINGS | NUMBERS | {SPECULATIVE, "--spec-draft-p-min"}  # the options an entry's arguments name
-KINDS = frozenset(f"{SPECULATIVE} {kind}" for kind in NGRAMS | DRAFTS)  # a kind is known when --spec-type lists it
-# Every option, and kind of speculative decoding, a model of the catalogue may need its llama-server to know.
-ADMITTED = ARGUMENTS | KINDS | {DRAFT}
+ADMITTED = ARGUMENTS | {DRAFT}  # every option, besides the kinds of --spec-type, a model may need
+
+
+def known(options: frozenset[str]) -> frozenset[str]:
+    """Of the options a llama-server knows, those a model of the catalogue may need, with the kinds of speculative
+    decoding it lists as "--spec-type <kind>"."""
+    return frozenset(option for option in options if option in ADMITTED or option.startswith(f"{SPECULATIVE} "))
+
+
 SKEW = datetime.timedelta(hours=1)  # how far ahead of this device's clock an entry may be dated
 
 
@@ -123,7 +130,7 @@ class Model:
     flags: tuple[str, ...]
     changed: str  # when this entry was added or removed, UTC; earlier entries come first when memory is short
     removed: bool = False
-    draft: Weights | None = None  # the draft model llama-server drafts with, named by a draft kind of --spec-type
+    draft: Weights | None = None  # the draft model llama-server drafts with, for a draft kind of --spec-type
 
     @property
     def moment(self) -> datetime.datetime:
@@ -167,11 +174,9 @@ class Model:
         if not 0 < self.context <= 1 << 20:
             raise ValueError(f"{self.name}: {self.context} tokens of context are out of range")
         Weights(self.url, self.sha256, self.bytes, self.cache)  # its file, checked as every file is
-        if len(self.options & {f"{SPECULATIVE} {kind}" for kind in DRAFTS}) != (self.draft is not None):
-            raise ValueError(
-                f"{self.name}: a draft model goes with one draft kind of {SPECULATIVE}, and a draft kind with a draft"
-                " model"
-            )
+        options = self.options  # which checks its arguments
+        if self.draft and not any(option.startswith(f"{SPECULATIVE} {DRAFTING}") for option in options):
+            raise ValueError(f"{self.name}: a draft model goes with a kind of {SPECULATIVE} named {DRAFTING}<name>")
         if self.moment > datetime.datetime.now(datetime.UTC) + SKEW:
             raise ValueError(f"{self.name} is dated {self.changed}, ahead of this device's clock")
 
@@ -199,7 +204,7 @@ def _options(flags: tuple[str, ...]) -> frozenset[str]:
 
 def _admitted(flag: str, value: str) -> bool:
     if flag == SPECULATIVE:
-        return set(value.split(",")) <= NGRAMS | DRAFTS
+        return all(len(kind) <= 32 and KIND.fullmatch(kind) for kind in value.split(","))
     return (NUMBER if flag in NUMBERS else VALUE).fullmatch(value) is not None
 
 

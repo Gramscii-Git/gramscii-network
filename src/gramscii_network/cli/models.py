@@ -1,5 +1,6 @@
 """The commands about the network's models: search, add, remove, models and download."""
 
+import itertools
 import sys
 from dataclasses import asdict
 
@@ -30,7 +31,13 @@ async def add(args) -> None:
     root = identity.home()
     _editable(root)
     arguments = tuple(part for argument in args.arg for part in argument.split("=", 1))  # llama-server takes no =
-    if args.draft and not any(kind in argument.split(",") for argument in arguments for kind in catalogue.DRAFTS):
+    kinds = [
+        kind
+        for flag, value in itertools.pairwise(arguments)
+        if flag == catalogue.SPECULATIVE
+        for kind in value.split(",")
+    ]
+    if args.draft and not any(kind.startswith(catalogue.DRAFTING) for kind in kinds):
         arguments += (catalogue.SPECULATIVE, "draft-simple")  # a draft model that drafts on its own
     async with ClientSession() as session:
         draft = await hub.weights(session, args.draft, args.draft_file, "--draft-file") if args.draft else None

@@ -7,7 +7,7 @@ import psutil
 import pytest
 from conftest import STAND_IN
 
-from gramscii_network import catalogue
+from gramscii_network import backend, catalogue
 from gramscii_network.backend import Busy, Failed, Files, Full, Running, Servers, probe
 from gramscii_network.catalogue import MIB
 
@@ -136,6 +136,8 @@ def test_the_version_and_options_of_llama_server_are_read_and_a_program_that_is_
 async def test_a_model_whose_options_the_llama_server_does_not_know_is_not_started(tmp_path):
     known, unknown = model("known", ("--spec-type", "ngram-mod")), model("unknown", ("--spec-ngram-mod-n-max", "64"))
     kind = model("kind", ("--spec-type", "ngram-map-k4v"))  # an option it knows, with a kind it does not list
+    for listed in ("--spec-type none,draft-mtp,ngram-mod   types", "--spec-type [none|draft-mtp|ngram-mod]   types"):
+        assert {"--spec-type draft-mtp", "--spec-type ngram-mod"} <= backend._options(listed)
     pool = servers(tmp_path, known.memory + unknown.memory)
     try:
         assert pool.runs(known) and not pool.runs(unknown) and not pool.runs(kind)

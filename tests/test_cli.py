@@ -1,5 +1,6 @@
 """The commands as the owner types them."""
 
+import asyncio
 import datetime
 import json
 import sys
@@ -24,6 +25,18 @@ def test_create_declares_this_computer_under_its_own_name(tmp_path, monkeypatch,
     assert (me.network, entry.kind, entry.name) == ("casa", "computer", hardware.machine_name())
     run(monkeypatch, "devices")
     assert hardware.machine_name() in capsys.readouterr().out
+
+
+async def test_add_drafts_with_draft_simple_unless_the_arguments_name_a_draft_kind(tmp_path, monkeypatch, fake_hub):
+    monkeypatch.setenv("GRAMSCII_NETWORK_HOME", str(tmp_path / "home"))
+    run(monkeypatch, "create", "casa")
+    for name, arguments in (("simple", ()), ("heads", ("--arg=--spec-type=draft-mtp",))):
+        words = ("add", "example/tiny-GGUF", "--file", "tiny-Q4_K_M.gguf", "--name", name, *arguments)
+        await asyncio.to_thread(
+            run, monkeypatch, *words, "--draft", "example/tiny-GGUF", "--draft-file", "small-Q8_0.gguf"
+        )
+    flags = {model.name: model.flags for model in catalogue.load(tmp_path / "home").models}
+    assert flags == {"simple": ("--spec-type", "draft-simple"), "heads": ("--spec-type", "draft-mtp")}
 
 
 def test_phone_asks_to_start_the_computer_before_it_has_a_certificate_for_phones(tmp_path, monkeypatch):
