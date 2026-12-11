@@ -18,6 +18,7 @@ class Device:
     lends: bool = True  # false when the owner never lends: the device keeps copies for itself only
     ready: frozenset[str] = frozenset()  # the models whose files are already here
     downloads: bool = True  # false when the owner turned downloads off: the device holds only the files it has
+    options: frozenset[str] = frozenset()  # the options of a catalogue its llama-server knows
 
 
 @dataclass(frozen=True)
@@ -31,12 +32,15 @@ def plan(devices: list[Device], models: tuple[Model, ...]) -> Plan:
     so no file travels again, and among those or else among all, the one with the least room that still fits it, so
     the large rooms stay free for the large models. Then every device fills what room is left with copies of the
     smallest models, which keeps frequent small work on the device that asks for it. A device that does not download
-    takes only the models whose files it already has."""
+    takes only the models whose files it already has, and none takes a model whose options its llama-server does not
+    know."""
     free = {device.id: [device.memory, device.disk] for device in devices}
     holds: dict[str, set[str]] = {device.id: set() for device in devices}
 
     def fits(device: Device, model: Model) -> bool:
         if not device.downloads and model.name not in device.ready:
+            return False
+        if not model.options <= device.options:
             return False
         return free[device.id][0] >= model.memory and free[device.id][1] >= model.bytes
 

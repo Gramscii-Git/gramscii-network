@@ -6,6 +6,7 @@ import sys
 import textwrap
 
 import pytest
+from conftest import STAND_IN
 
 from gramscii_network import catalogue, cli, hardware, identity, manifest
 
@@ -65,3 +66,32 @@ def test_connect_gives_each_agent_its_settings_for_this_device_s_gateway(tmp_pat
     assert "export ANTHROPIC_MODEL=coder" in printed and '"contextWindow": 65536' in printed
     with pytest.raises(SystemExit, match="no model 'other'"):
         run(monkeypatch, "connect", "--model", "other")
+
+
+def test_status_without_the_agent_keeps_only_the_models_whose_options_this_llama_server_knows(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("GRAMSCII_NETWORK_HOME", str(home))
+    run(monkeypatch, "create", "casa")
+    binary = tmp_path / "llama-server"
+    binary.write_text(STAND_IN)
+    binary.chmod(0o755)
+    settings = home / "settings.toml"
+    settings.write_text(settings.read_text().replace('"llama-server"', json.dumps(str(binary))))
+    moment = datetime.datetime.now(datetime.UTC).strftime(catalogue.MOMENT)
+    url = f"{catalogue.HUB}/example/chat-GGUF/resolve/{'0' * 40}/chat-Q4_K_M.gguf"
+    chat = catalogue.Model("chat", url, "0" * 64, 1 << 20, 2048, 0, ("--spec-type", "ngram-mod"), moment)
+    coder = catalogue.Model(
+        "coder", url.replace("chat", "coder"), "1" * 64, 1 << 20, 2048, 0, ("--spec-ngram-mod-n-max", "64"), moment
+    )
+    catalogue.save(home, catalogue.Catalogue(()).put(chat).put(coder))
+    monkeypatch.setattr(cli.network, "gateway", lambda root, path, sent=None: None)  # the agent does not run
+    capsys.readouterr()
+    run(monkeypatch, "status")
+    printed = capsys.readouterr().out
+    assert "On its own it would keep: chat\n" in printed
+    assert "Its llama-server does not know the options of: coder\n" in printed and "no room" not in printed
+    settings.write_text(settings.read_text().replace(json.dumps(str(binary)), json.dumps(str(tmp_path / "none"))))
+    with pytest.raises(SystemExit, match="llama-server does not run as"):
+        run(monkeypatch, "status")

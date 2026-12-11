@@ -45,7 +45,7 @@ def main() -> None:
         "--arg",
         action="append",
         default=[],
-        help="a llama-server argument, repeated for each (for example --arg=--embedding)",
+        help="a llama-server argument, repeated for each (for example --arg=--embedding or --arg=-fa=on)",
     )
     command.add_argument("--plan", action="store_true", help="show what the plan would become, changing nothing")
     command.set_defaults(run=lambda a: asyncio.run(add(a)))

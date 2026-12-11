@@ -30,7 +30,8 @@ async def add(args) -> None:
     root = identity.home()
     _editable(root)
     async with ClientSession() as session:
-        model = await hub.resolve(session, args.repository, args.file, args.name, args.context, tuple(args.arg))
+        arguments = tuple(part for argument in args.arg for part in argument.split("=", 1))  # llama-server takes no =
+        model = await hub.resolve(session, args.repository, args.file, args.name, args.context, arguments)
     current = catalogue.load(root)
     if current.get(model.name):
         raise SystemExit(f"The catalogue already has {model.name!r}: remove it first or choose another --name.")

@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.7.0** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.7.1** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -305,7 +305,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.7.0/gramscii_network-0.7.0-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.7.1/gramscii_network-0.7.1-py3-none-any.whl
 gramscii-network --version
 ```
 
@@ -372,16 +372,25 @@ The catalogue starts **empty**: the network serves only the models its owners ad
 - **`--name`** is the name apps ask for. By default it is the file's name.
 - **`--context`** sets the tokens of context: 8192 by default.
 - **`--arg`** passes a llama-server argument, once per argument. An embedding model needs `--arg=--embedding`.
+  llama-server takes an option's value as the next argument, so `--arg=-fa=on` is kept as `-fa` and `on`.
   Because the catalogue travels between devices, only arguments that name no file are accepted:
   - on their own: `--embedding`, `--embeddings`, `--reranking`, `--rerank`, `--jinja`, `--no-webui`;
   - with a plain value (letters, digits, `.`, `_`, `-`): `--pooling`, `-fa`/`--flash-attn`,
     `-ctk`/`--cache-type-k`, `-ctv`/`--cache-type-v`, `-np`/`--parallel`, `-b`/`--batch-size`,
-    `-ub`/`--ubatch-size`, `--reasoning-format`.
+    `-ub`/`--ubatch-size`, `--reasoning-format`;
+  - speculative decoding from the n-grams of the context itself, which needs no second model: `--spec-type` with
+    `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod` or `ngram-cache`, several joined by commas, and the
+    sizes `--spec-ngram-mod-n-min`, `--spec-ngram-mod-n-max`, `--spec-ngram-mod-n-match` and
+    `--spec-ngram-{simple,map-k,map-k4v}-{size-n,size-m,min-hits}`, in digits.
+- **A device takes a model only if its llama-server knows every option the model's arguments name.** Options change
+  name between versions of llama.cpp: a device whose llama-server does not know one neither keeps the model nor loads
+  it, and its apps get the model from a device that can. `status` shows the version of each device's llama-server.
 - **One file per model:** models split over several files are not supported yet.
 
 ```bash
 gramscii-network add Qwen/Qwen3-Embedding-0.6B-GGUF --file Qwen3-Embedding-0.6B-Q8_0.gguf \
     --name qwen3-embedding --arg=--embedding
+gramscii-network add <repository> --file <file> --name coder --arg=--spec-type --arg=ngram-mod
 ```
 
 ## Using the network from an app
@@ -458,7 +467,7 @@ certificate they declared; any other device, phones included, gets 403 `not_admi
 
 | Request | Who serves it | Answer |
 |---|---|---|
-| `GET /state` | every device | its id, name, kind, version and protocol, the version of its llama-server, accelerator, budgets, models ready, whether it downloads and lends now, the requests it answers now |
+| `GET /state` | every device | its id, name, kind, version and protocol, the version of its llama-server and the options of a catalogue it knows, accelerator, budgets, models ready, whether it downloads and lends now, the requests it answers now |
 | `POST /v1/...` | every device | a request for a model it holds; 503 `busy` while it does not lend or has no memory for it, 503 `full` when every slot of the model's llama-server is taken and the request carries `X-Gramscii-Network-Queue: no`, 503 `failed` when llama-server could not load it, and the asking device tries the next one; a request without that header waits in the queue of a full llama-server |
 | `GET /catalogue` | devices without a server | its copy of the catalogue, for merging |
 | `GET /manifest` | devices without a server | its copy of the manifest, for merging |
@@ -493,8 +502,7 @@ order of the exchanges.
 - **Models split over several files.**
 - **Windows.**
 - **Measured speed.** The plan weighs memory, disk and the kind of accelerator, not measured speed.
-- **Speculative decoding.** The catalogue admits neither a draft model nor llama-server's n-gram options, whose
-  names change between versions of llama.cpp.
+- **Speculative decoding with a draft model.** A draft model is a second file, which a catalogue entry cannot name.
 - **Prompts kept across a model's restart.** A model that leaves memory after 5 idle minutes loses the prompts its
   llama-server held.
 - **Networks of several segments without a server.** Announcements reach only the local segment; `join --address`
@@ -535,6 +543,8 @@ files with real sha256 digests. They cover:
   sites, and every door reaching only `/v1/` of llama-server;
 - the version and options of llama-server read at the start, its slots read once a model is loaded, and
   `--cache-ram 0` given only to a llama-server that knows it;
+- speculative decoding from n-grams admitted in the catalogue and every other kind refused, and a model whose options
+  a device's llama-server does not know neither placed on that device nor loaded there;
 - a conversation its app names, by `prompt_cache_key` or `X-Session-Affinity`, sent back to the device that answered
   it whatever its messages;
 - the requests and tokens counted by the device that answered and by the one that asked, the tokens read from whole

@@ -1,4 +1,5 @@
 import random
+from dataclasses import replace
 
 from gramscii_network.catalogue import HUB, Model
 from gramscii_network.hardware import GIB, Hardware, disk_budget, memory_budget
@@ -99,3 +100,13 @@ def test_a_device_that_does_not_download_holds_only_the_files_it_has():
     assert plan([keeper], models) == Plan({"keeper": ("m1",)}, ("m0",))
     other = Device("other", "cpu", 8 * GIB, 100 * GIB)
     assert plan([keeper, other], models).holds == {"keeper": ("m1",), "other": ("m0", "m1")}
+
+
+def test_no_device_takes_a_model_whose_options_its_llama_server_does_not_know():
+    fast = replace(MODELS[0], name="fast", flags=("--spec-type", "ngram-mod"))
+    older = Device("older", "metal", 64 * GIB, 200 * GIB)  # the larger, whose llama-server does not know --spec-type
+    newer = Device("newer", "metal", 8 * GIB, 200 * GIB, options=frozenset({"--spec-type"}))
+    placed = plan([older, newer], (fast, MODELS[1]))
+    assert "fast" in placed.holds["newer"] and "fast" not in placed.holds["older"]
+    assert MODELS[1].name in placed.holds["older"]
+    assert plan([older], (fast,)).homeless == ("fast",)

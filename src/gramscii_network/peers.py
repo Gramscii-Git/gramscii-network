@@ -15,13 +15,14 @@ from .reports import Once
 
 # The shape of what devices tell each other. A device of another protocol is neither believed nor counted on: the
 # older one is to be updated.
-PROTOCOL = 2
+PROTOCOL = 3
 FIELDS = {
     "device": str,
     "name": str,
     "kind": str,
     "version": str,
     "llama": str,
+    "options": list,
     "network": str,
     "catalogue": str,
     "manifest": str,
@@ -55,6 +56,8 @@ def checked(state) -> dict:
         raise ValueError(f"its accelerator, memory, disk or work is not one this device knows: {state!r}")
     if not all(isinstance(name, str) for name in state["ready"]):
         raise ValueError("its ready models are not names")
+    if not all(isinstance(option, str) for option in state["options"]):
+        raise ValueError("its llama-server options are not names")
     return state
 
 

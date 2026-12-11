@@ -89,12 +89,45 @@ def test_an_entry_from_another_device_reaches_nothing_but_its_own_model_file():
         _entry(flags=["--log-file", "/Users/someone/.zshrc"]),
         _entry(flags=["--pooling", "../mean"]),
         _entry(changed="9999-01-01T00:00:00.000000Z"),
+        _entry(flags=["-fa=on"]),  # llama-server takes the value as the next argument only
+        _entry(flags=["--pooling"]),
     ]
     assert catalogue.imported(refused).entries == ()
-    allowed = _entry(name="embedding", flags=["--embedding", "--pooling", "mean", "-fa=on"])
+    allowed = _entry(name="embedding", flags=["--embedding", "--pooling", "mean", "-fa", "on"])
     assert [model.name for model in catalogue.imported([allowed, *refused]).models] == ["embedding"]
 
 
 def test_entries_of_another_shape_are_refused_and_nothing_stops():
     assert catalogue.imported([_entry(flags=[1]), _entry(bytes=float("inf"))]).entries == ()
     assert catalogue.imported(5).entries == catalogue.imported(None).entries == ()
+
+
+def test_speculative_decoding_from_n_grams_is_admitted_and_no_other_kind():
+    admitted = [
+        ["--spec-type", "ngram-mod"],
+        [
+            "--spec-type",
+            "ngram-simple,ngram-map-k4v",
+            "--spec-ngram-simple-size-n",
+            "8",
+            "--spec-ngram-simple-size-m",
+            "32",
+        ],
+        ["--spec-type", "ngram-cache", "--spec-ngram-mod-n-max", "64"],
+    ]
+    refused = [
+        ["--spec-type", "draft-simple"],  # it needs a draft model's file
+        ["--spec-type", "ngram-mod,draft-eagle3"],
+        ["--spec-type", ""],
+        ["--spec-ngram-mod-n-max", "lots"],
+        ["--spec-ngram-mod-n-max", "1e9"],
+        ["--draft-max", "16"],  # a name llama-server has removed
+        ["--spec-draft-model", "draft.gguf"],
+        ["--spec-type=ngram-mod"],
+    ]
+    for flags in admitted:
+        assert len(catalogue.imported([_entry(flags=flags)]).models) == 1, flags
+    for flags in refused:
+        assert catalogue.imported([_entry(flags=flags)]).entries == (), flags
+    model = catalogue.imported([_entry(flags=admitted[1])]).models[0]
+    assert model.options == {"--spec-type", "--spec-ngram-simple-size-n", "--spec-ngram-simple-size-m"}

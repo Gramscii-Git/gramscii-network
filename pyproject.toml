@@ -1,6 +1,6 @@
 [project]
 name = "gramscii-network"
-version = "0.7.0"
+version = "0.7.1"
 description = "Devices on one private network share their local AI models"
 readme = "README.md"
 license = "MIT"

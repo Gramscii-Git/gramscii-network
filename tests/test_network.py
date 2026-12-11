@@ -188,7 +188,7 @@ async def test_add_and_remove_with_plan_say_what_the_plan_would_become_and_chang
         return capsys.readouterr().out
 
     added = await asyncio.to_thread(
-        typed, "add", "example/tiny-GGUF", "--file", "small-Q8_0.gguf", "--name", "small", "--plan"
+        typed, "add", "example/tiny-GGUF", "--file", "small-Q8_0.gguf", "--name", "small", "--arg=-fa=on", "--plan"
     )
     assert "Mac A would keep small, downloading" in added and "Mac B would keep small, downloading" in added
     removed = await asyncio.to_thread(typed, "remove", "tiny", "--plan")
@@ -241,6 +241,22 @@ async def test_the_gateway_does_not_wait_for_a_model_no_device_can_load(mesh):
             assert "no free device" in (await response.json())["error"]["message"]
     assert time.monotonic() - started < serving.WAIT
     assert a.agent.serving.ledger.events["refused"] == 1 and a.agent.serving.ledger.events["refused_busy"] == 0
+
+
+async def test_a_device_whose_llama_server_does_not_know_a_model_s_options_neither_takes_nor_serves_it(mesh, caplog):
+    a, b, tiny = mesh
+    fast = replace(tiny, flags=("--spec-type", "ngram-mod"), changed=catalogue.now())
+    for node in (a, b):
+        node.agent.catalogue = node.agent.catalogue.put(fast)
+        await node.agent.keeper.download(fast)
+    b.servers.options -= {"--spec-type"}  # an older llama-server
+    await a.agent._mesh_round()
+    await b.agent._mesh_round()
+    assert "--spec-type" in a.agent.state()["options"] and "--spec-type" not in b.agent.state()["options"]
+    assert a.agent.peers[b.me.device].state["ready"] == [] and b.files.ready(fast)  # its file is here, unused
+    assert a.agent.plan.holds == b.agent.plan.holds == {a.me.device: ("tiny",), b.me.device: ()}
+    assert (await b.ask("tiny"))[:2] == (200, "Mac A")  # its own apps are answered by the device that runs it
+    assert b.servers.running == {} and "does not know" not in caplog.text  # nor did it try
 
 
 async def test_a_device_that_declines_passes_the_request_to_the_next_one(tmp_path, fake_hub, monkeypatch):
@@ -526,7 +542,9 @@ async def test_a_device_whose_state_is_malformed_or_of_another_protocol_is_not_b
     monkeypatch.setattr(agent, "MISSES", 1)
     assert a.agent.peers[b.me.device].state["llama"] == "0 (stand-in)"
     wrongs = [
-        {"protocol": 1},
+        {"protocol": 2},
+        {"options": None},
+        {"options": ["--embedding", 1]},
         {"accelerator": "tpu"},
         {"memory": "a lot"},
         {"ready": [1]},
@@ -540,7 +558,7 @@ async def test_a_device_whose_state_is_malformed_or_of_another_protocol_is_not_b
     monkeypatch.setattr(b.agent, "state", lambda: {key: value for key, value in whole().items() if key != "disk"})
     await a.agent._mesh_round()
     assert a.agent.peers[b.me.device].state is None
-    assert "speaks protocol 1" in caplog.text and "its disk is None" in caplog.text
+    assert "speaks protocol 2" in caplog.text and "its disk is None" in caplog.text
     monkeypatch.setattr(b.agent, "state", lambda: {**whole(), "device": a.me.device})  # B speaks for A
     for _ in range(2):
         await a.agent._mesh_round()

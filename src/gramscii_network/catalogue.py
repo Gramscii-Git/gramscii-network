@@ -40,6 +40,25 @@ SETTINGS = frozenset(
     }
 )
 VALUE = re.compile(r"[A-Za-z0-9._-]{1,32}")
+# Speculative decoding that needs no second model: drafts taken from n-grams of the context itself. The other kinds
+# need a draft model's file, which a catalogue entry cannot name.
+SPECULATIVE = "--spec-type"
+NGRAMS = frozenset({"ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache"})
+NUMBERS = frozenset(
+    f"--spec-ngram-{name}"
+    for name in (
+        "mod-n-min",
+        "mod-n-max",
+        "mod-n-match",
+        *(
+            f"{kind}-{setting}"
+            for kind in ("simple", "map-k", "map-k4v")
+            for setting in ("size-n", "size-m", "min-hits")
+        ),
+    )
+)
+NUMBER = re.compile(r"[0-9]{1,9}")
+ADMITTED = SWITCHES | SETTINGS | NUMBERS | {SPECULATIVE}  # every llama-server option a catalogue may carry
 SKEW = datetime.timedelta(hours=1)  # how far ahead of this device's clock an entry may be dated
 
 
@@ -72,6 +91,11 @@ class Model:
         return self.url.rsplit("/", 1)[1]
 
     @property
+    def options(self) -> frozenset[str]:
+        """The llama-server options its arguments name, which a device's llama-server must know to load it."""
+        return _options(self.flags)
+
+    @property
     def memory(self) -> int:
         """Memory the model needs while loaded: its weights with a tenth more, the cache of its whole context, which
         llama-server allocates when it starts, and llama.cpp's buffers."""
@@ -92,25 +116,34 @@ class Model:
                 f"{self.name}: {self.bytes} bytes, {self.context} tokens of context and {self.cache} bytes of cache"
                 " per token are out of range"
             )
-        _check_arguments(self.flags)
+        _options(self.flags)
         if self.moment > datetime.datetime.now(datetime.UTC) + SKEW:
             raise ValueError(f"{self.name} is dated {self.changed}, ahead of this device's clock")
 
 
-def _check_arguments(flags: tuple[str, ...]) -> None:
+def _options(flags: tuple[str, ...]) -> frozenset[str]:
+    """The options `flags` name, each followed by its value as the next argument, as llama-server takes them; raises
+    ValueError when one is not an option a shared catalogue may carry, with a value it may have."""
     if not all(isinstance(flag, str) for flag in flags):
         raise ValueError("the llama-server arguments are not all text")
+    named = set()
     rest = list(flags)
     while rest:
-        flag, has_value, value = rest.pop(0).partition("=")
-        if flag in SWITCHES and not has_value:
+        flag = rest.pop(0)
+        if flag in SWITCHES:
+            named.add(flag)
             continue
-        if flag in SETTINGS:
-            if not has_value and rest:
-                value = rest.pop(0)
-            if VALUE.fullmatch(value):
-                continue
+        if flag in ADMITTED and rest and _admitted(flag, rest.pop(0)):
+            named.add(flag)
+            continue
         raise ValueError(f"the llama-server argument {flag!r} is not one a shared catalogue may carry")
+    return frozenset(named)
+
+
+def _admitted(flag: str, value: str) -> bool:
+    if flag == SPECULATIVE:
+        return set(value.split(",")) <= NGRAMS
+    return (NUMBER if flag in NUMBERS else VALUE).fullmatch(value) is not None
 
 
 def _model(entry: dict) -> Model:

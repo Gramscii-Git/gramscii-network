@@ -73,7 +73,12 @@ class Agent:
     # What this device is and holds.
 
     def ready(self) -> list[str]:
-        return [model.name for model in self.catalogue.models if self.files.ready(model)]
+        """The models this device can serve now: their files are here and its llama-server knows their options."""
+        return [model.name for model in self.catalogue.models if self.files.ready(model) and self.servers.runs(model)]
+
+    def options(self) -> frozenset[str]:
+        """The options a catalogue may carry that this device's llama-server knows."""
+        return catalogue.ADMITTED & self.servers.options
 
     def lending(self) -> bool:
         """Whether this device takes new requests from the network now. Requests it took always finish; a
@@ -101,6 +106,7 @@ class Agent:
             self.settings.lend != "never",
             frozenset(self.ready()),
             self.settings.download,
+            self.options(),
         )
 
     def state(self) -> dict:
@@ -111,6 +117,7 @@ class Agent:
             "kind": "computer",
             "version": __version__,
             "llama": self.servers.version,
+            "options": sorted(self.options()),
             "protocol": peers.PROTOCOL,
             "network": self.me.network_id,
             "catalogue": self.catalogue.digest,
@@ -243,6 +250,7 @@ class Agent:
                         state["lends"],
                         frozenset(state["ready"]),
                         state["downloads"],
+                        frozenset(state["options"]),
                     )
                 )
         return devices
@@ -421,15 +429,7 @@ async def run(root) -> None:
     settings = identity.settings(root)
     files = Files(root / "models")
     machine = hardware.detect()
-    try:
-        servers = Servers(
-            files, hardware.memory_budget(machine, settings.max_memory), settings.llama_server, root / "logs"
-        )
-    except OSError as failure:
-        raise SystemExit(
-            f"llama-server does not run as {settings.llama_server!r} ({failure}): install llama.cpp, or name the"
-            " program as llama_server in settings.toml."
-        ) from None
+    servers = Servers(files, hardware.memory_budget(machine, settings.max_memory), settings.llama_server, root / "logs")
     agent = Agent(me, settings, machine, files, servers)
     agent.session = ClientSession()
     try:

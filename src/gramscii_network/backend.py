@@ -206,8 +206,30 @@ def probe(binary: str) -> tuple[str, frozenset[str]]:
     version = re.search(r"^version: (.+)$", said[0].stdout + said[0].stderr, re.MULTILINE)
     if version is None:
         raise OSError(f"{binary} --version names no version")
-    options = re.findall(r"(?<![\w-])--?[a-z][a-z0-9-]*", said[1].stdout + said[1].stderr)
-    return version.group(1).strip(), frozenset(options)
+    return version.group(1).strip(), _options(said[1].stdout + said[1].stderr)
+
+
+def required(binary: str) -> tuple[str, frozenset[str]]:
+    """The version and options of the llama-server at `binary`; stops the command, saying what to do, when it does not
+    run as one."""
+    try:
+        return probe(binary)
+    except OSError as failure:
+        raise SystemExit(
+            f"llama-server does not run as {binary!r} ({failure}): install llama.cpp, or name the program as"
+            " llama_server in settings.toml."
+        ) from None
+
+
+def _options(listed: str) -> frozenset[str]:
+    """The options a llama-server's help lists, each in the column that begins an entry, less those it says were
+    removed: names in the descriptions are left out."""
+    known: set[str] = set()
+    for entry in re.split(r"\n(?=-)", listed):
+        if entry.startswith("-") and "has been removed" not in entry:
+            column = re.split(r" {2,}(?=[^\s-])|\n", entry, maxsplit=1)[0]  # spaces before the description
+            known |= set(re.findall(r"(?<![\w-])--?[a-z][a-z0-9-]*", column))
+    return frozenset(known)
 
 
 class Servers:
@@ -217,7 +239,7 @@ class Servers:
         self.files = files
         self.budget = budget
         self.binary = binary
-        self.version, self.options = probe(binary)
+        self.version, self.options = required(binary)
         self.logs = logs
         self.running: dict[str, Running] = {}
         self.locks: dict[str, asyncio.Lock] = {}
@@ -241,10 +263,18 @@ class Servers:
                 continue
         return total
 
+    def runs(self, model: Model) -> bool:
+        """Whether this device's llama-server knows every option the model's arguments name."""
+        return model.options <= self.options
+
     async def acquire(self, model: Model, queue: bool = True) -> str:
         """The address of a llama-server serving `model`, counted as busy until `release`. Raises Busy when the
-        memory it needs is taken by models in use or still loading, and Full, unless the request may `queue` behind
-        the others, when every slot of the llama-server is taken."""
+        memory it needs is taken by models in use or still loading, Full, unless the request may `queue` behind the
+        others, when every slot of the llama-server is taken, and Failed when the llama-server does not know an
+        option of the model."""
+        if not self.runs(model):
+            unknown = ", ".join(sorted(model.options - self.options))
+            raise Failed(f"llama-server {self.version} does not know {unknown}, which {model.name} needs: update it")
         async with self.locks.setdefault(model.name, asyncio.Lock()):
             server = self.running.get(model.name)
             if server is None or server.process.returncode is not None:

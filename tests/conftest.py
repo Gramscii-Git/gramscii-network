@@ -55,15 +55,27 @@ WEIGHTS = {
     "small-Q8_0.gguf": gguf_file(tiny_header(4), b"small weights " * 900),
 }
 
+# The help of the stand-in: options with a short name, aligned as llama-server aligns them, a list of values on the
+# option's own line, an option it says was removed, and an option named only in a description.
+HELP = [
+    "-cram, --cache-ram N   maximum cache size in MiB",
+    "-np,   --parallel N   server slots",
+    "-fa,   --flash-attn [on|off|auto]   set Flash Attention use",
+    "--spec-type none,ngram-simple,ngram-mod",
+    "                      types of speculative decoding, sized by --spec-ngram-mod-n-max for ngram-mod",
+    "--draft-max N         the argument has been removed. use --spec-draft-n-max",
+]
+
 STAND_IN = textwrap.dedent(f"""\
     #!{sys.executable}
     import json, os, sys
     from http.server import BaseHTTPRequestHandler, HTTPServer
+    HELP = {HELP!r}
     arguments = sys.argv[1:]
     if arguments == ["--version"]:
         sys.exit(print("version: 0 (stand-in)", file=sys.stderr))
     if arguments == ["--help"]:
-        sys.exit(print("-cram, --cache-ram N   maximum cache size in MiB\\n-np,   --parallel N   server slots"))
+        sys.exit(print(*HELP, sep="\\n"))
     weights = os.path.basename(arguments[arguments.index("-m") + 1])
     port = int(arguments[arguments.index("--port") + 1])
     slots = int(arguments[arguments.index("-np") + 1]) if "-np" in arguments else 1

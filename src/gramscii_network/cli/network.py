@@ -12,7 +12,7 @@ from aiohttp import ClientSession, web
 from zeroconf import IPVersion
 
 from .. import agent, catalogue, hardware, identity, manifest, pairing, peers, phones
-from ..backend import Files
+from ..backend import Files, required
 from ..discovery import SERVICE, Announcer, Seen, addresses, browse
 from ..placement import Device, plan
 
@@ -49,10 +49,12 @@ def running(root) -> dict | None:
 def here(root) -> tuple[hardware.Hardware, Device, Files]:
     files = Files(root / "models")
     machine = hardware.detect()
-    max_memory = identity.settings(root).max_memory if (root / "settings.toml").exists() else None
+    settings = identity.settings(root) if (root / "settings.toml").exists() else None
+    max_memory = settings.max_memory if settings else None
     held = files.held(catalogue.load(root).models)
     disk = hardware.disk_budget(hardware.disk_free(files.root), held)
-    own = Device("this", machine.accelerator, hardware.memory_budget(machine, max_memory), disk)
+    options = catalogue.ADMITTED & required(settings.llama_server if settings else "llama-server")[1]
+    own = Device("this", machine.accelerator, hardware.memory_budget(machine, max_memory), disk, options=options)
     return machine, own, files
 
 
@@ -281,7 +283,8 @@ def status(args) -> None:
     network = running(root)
     if network is None:
         machine, own, _ = here(root)
-        alone = plan([own], catalogue.load(root).models)
+        models = catalogue.load(root).models
+        alone = plan([own], models)
         print("gramscii-network is not running on this device.")
         print(
             f"{machine.name}: {machine.accelerator}, {gb(machine.memory)} of memory, {gb(own.memory)} for"
@@ -291,8 +294,11 @@ def status(args) -> None:
             print("The catalogue is empty: choose models with `gramscii-network search` and `gramscii-network add`.")
             return
         print("On its own it would keep: " + (", ".join(alone.holds["this"]) or "nothing"))
-        if alone.homeless:
-            print("It has no room for: " + ", ".join(alone.homeless))
+        unknown = [model.name for model in models if model.name in alone.homeless and not model.options <= own.options]
+        if unknown:
+            print("Its llama-server does not know the options of: " + ", ".join(unknown))
+        if roomless := [name for name in alone.homeless if name not in unknown]:
+            print("It has no room for: " + ", ".join(roomless))
         return
     kind = {"mesh": "without a server", "server": "this device is its server", "member": "with a server"}
     print(f"Network {network['network']!r}, {kind[network['role']]}")
@@ -313,7 +319,10 @@ def status(args) -> None:
     for entry in network["plan"]:
         print(f"  {entry['name']} [{entry['device']}]: {', '.join(entry['models']) or 'nothing'}")
     if network["homeless"]:
-        print("No device can take, for lack of room or with downloads off: " + ", ".join(network["homeless"]))
+        print(
+            "No device can take, for lack of room, with downloads off or with a llama-server that does not know their"
+            " options: " + ", ".join(network["homeless"])
+        )
     _requests(network["requests"])
 
 

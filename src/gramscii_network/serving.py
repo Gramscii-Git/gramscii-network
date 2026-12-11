@@ -165,7 +165,7 @@ class Serving:
         the model, then the free devices that hold it, best first; `last`, which answered the conversation last,
         before them all."""
         holders: list[tuple[str, Peer | None]] = (
-            [(self.agent.me.device, None)] if here and self.agent.files.ready(model) else []
+            [(self.agent.me.device, None)] if here and model.name in self.agent.ready() else []
         )
         holders += [(peer.seen.device, peer) for peer in self._lenders(model)]
         return sorted(holders, key=lambda holder: holder[0] != last)

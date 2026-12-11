@@ -8,7 +8,7 @@ import pytest
 from conftest import STAND_IN
 
 from gramscii_network import catalogue
-from gramscii_network.backend import Busy, Files, Full, Running, Servers, probe
+from gramscii_network.backend import Busy, Failed, Files, Full, Running, Servers, probe
 from gramscii_network.catalogue import MIB
 
 
@@ -120,7 +120,23 @@ async def test_llama_server_keeps_no_prompts_beside_its_slots_where_it_knows_how
 
 def test_the_version_and_options_of_llama_server_are_read_and_a_program_that_is_not_one_is_refused(tmp_path):
     pool = servers(tmp_path, 1024 * MIB)
-    assert pool.version == "0 (stand-in)" and {"--cache-ram", "-np", "--parallel"} <= pool.options
+    assert pool.version == "0 (stand-in)"
+    assert {"--cache-ram", "-cram", "-np", "--parallel", "--spec-type"} <= pool.options
+    assert not {"--draft-max", "--spec-ngram-mod-n-max", "--spec-draft-n-max"} & pool.options  # removed, or only named
     for program in ("/usr/bin/true", str(tmp_path / "missing")):
         with pytest.raises(OSError):
             probe(program)
+
+
+async def test_a_model_whose_options_the_llama_server_does_not_know_is_not_started(tmp_path):
+    known, unknown = model("known", ("--spec-type", "ngram-mod")), model("unknown", ("--spec-ngram-mod-n-max", "64"))
+    pool = servers(tmp_path, known.memory + unknown.memory)
+    try:
+        assert pool.runs(known) and not pool.runs(unknown)
+        with pytest.raises(Failed, match="does not know --spec-ngram-mod-n-max, which unknown needs"):
+            await pool.acquire(unknown)
+        assert pool.running == {}
+        await pool.acquire(known)
+        assert list(pool.running) == ["known"]
+    finally:
+        await pool.close()
