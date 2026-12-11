@@ -12,10 +12,10 @@ from gramscii_network.backend import Busy, Failed, Files, Full, Running, Servers
 from gramscii_network.catalogue import MIB
 
 
-def model(name: str, flags: tuple[str, ...] = ()) -> catalogue.Model:
+def model(name: str, flags: tuple[str, ...] = (), draft: catalogue.Weights | None = None) -> catalogue.Model:
     moment = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     url = f"{catalogue.HUB}/example/{name}-GGUF/resolve/{'0' * 40}/{name}-Q4_K_M.gguf"
-    return catalogue.Model(name, url, "0" * 64, 100 * MIB, 2048, 0, flags, moment)
+    return catalogue.Model(name, url, "0" * 64, 100 * MIB, 2048, 0, flags, moment, draft=draft)
 
 
 def servers(tmp_path, budget: int) -> Servers:
@@ -126,7 +126,7 @@ def test_the_version_and_options_of_llama_server_are_read_and_a_program_that_is_
     other = tmp_path / "other"  # a program whose help this program does not read as llama-server's
     other.write_text("#!/bin/sh\necho 'version: 2 (other)'\necho '--help   print usage'\n")
     other.chmod(0o755)
-    with pytest.raises(OSError, match="does not list --host, --port, -c, -m, -ngl"):
+    with pytest.raises(OSError, match="does not list --alias, --host, --port, -c, -m, -ngl"):
         probe(str(other))
     for program in ("/usr/bin/true", str(tmp_path / "missing")):
         with pytest.raises(OSError):
@@ -135,13 +135,37 @@ def test_the_version_and_options_of_llama_server_are_read_and_a_program_that_is_
 
 async def test_a_model_whose_options_the_llama_server_does_not_know_is_not_started(tmp_path):
     known, unknown = model("known", ("--spec-type", "ngram-mod")), model("unknown", ("--spec-ngram-mod-n-max", "64"))
+    kind = model("kind", ("--spec-type", "ngram-map-k4v"))  # an option it knows, with a kind it does not list
     pool = servers(tmp_path, known.memory + unknown.memory)
     try:
-        assert pool.runs(known) and not pool.runs(unknown)
+        assert pool.runs(known) and not pool.runs(unknown) and not pool.runs(kind)
         with pytest.raises(Failed, match="does not know --spec-ngram-mod-n-max, which unknown needs"):
             await pool.acquire(unknown)
         assert pool.running == {}
         await pool.acquire(known)
         assert list(pool.running) == ["known"]
+    finally:
+        await pool.close()
+
+
+async def test_llama_server_drafts_with_the_draft_model_s_file_on_this_device(tmp_path):
+    url = f"{catalogue.HUB}/example/draft-GGUF/resolve/{'0' * 40}/draft-Q8_0.gguf"
+    draft = catalogue.Weights(url, "1" * 64, 10 * MIB, 0)
+    drafted = model("drafted", ("--spec-type", "draft-simple"), draft)
+    pool = servers(tmp_path, drafted.memory)
+    try:
+        pool.files.path(drafted.weights).write_bytes(b"0" * drafted.bytes)
+        pool.files.marker(drafted.weights).write_text(drafted.sha256)
+        assert pool.files.ready(drafted.weights) and not pool.files.complete(drafted)  # its draft model is missing
+        assert pool.files.held((drafted,)) == drafted.bytes
+        pool.files.partial(draft).write_bytes(b"half")
+        assert pool.files.held((drafted,)) == drafted.bytes + 4  # the part of the draft model downloaded
+        assert pool.runs(drafted)
+        await pool.acquire(drafted)
+        arguments = psutil.Process(pool.running["drafted"].process.pid).cmdline()
+        assert arguments[arguments.index("--spec-draft-model") + 1] == str(pool.files.path(draft))
+        assert arguments[arguments.index("--spec-type") + 1] == "draft-simple"
+        pool.options -= {"--spec-draft-model"}  # a llama-server that does not know it
+        assert not pool.runs(drafted)
     finally:
         await pool.close()

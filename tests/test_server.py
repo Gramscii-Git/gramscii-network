@@ -1,12 +1,13 @@
 """A network with a server: the real server agent and two members on loopback."""
 
 import time
+from dataclasses import replace
 
 import pytest
 from aiohttp import ClientSession
 from conftest import Node, created, paired, tiny_model
 
-from gramscii_network import backend, catalogue, cli, identity, manifest, peers, reports
+from gramscii_network import backend, catalogue, cli, hub, identity, manifest, peers, reports
 from gramscii_network.discovery import Seen
 
 
@@ -57,6 +58,23 @@ async def test_a_member_downloads_from_the_server_which_fetches_each_file_from_t
         await member.agent.keeper.download(tiny)
         assert member.files.ready(tiny)
     assert fake_hub == [tiny.file]
+
+
+async def test_a_member_downloads_a_draft_model_from_the_server_as_it_downloads_a_model(office, fake_hub):
+    server, (a, b), tiny = office
+    async with ClientSession() as session:
+        draft = await hub.weights(session, "example/tiny-GGUF", "small-Q8_0.gguf")
+    drafted = replace(tiny, flags=("--spec-type", "draft-simple"), changed=catalogue.now(), draft=draft)
+    server.agent.catalogue = server.agent.catalogue.put(drafted)
+    await _round(server, [a, b])
+    assert a.agent.catalogue.get("tiny") == drafted
+    await a.agent.keeper.download(drafted)  # the server answers "still fetching", and fetches both files
+    for task in list(server.agent.background):
+        await task
+    a.agent.keeper.waiting.clear()
+    await a.agent.keeper.download(drafted)
+    assert server.files.complete(drafted) and a.files.complete(drafted)
+    assert sorted(fake_hub) == sorted([tiny.file, draft.file])
 
 
 async def test_requests_go_from_member_to_member(office):

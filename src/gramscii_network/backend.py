@@ -15,12 +15,12 @@ from pathlib import Path
 import psutil
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
-from .catalogue import Model
+from .catalogue import DRAFT, SPECULATIVE, Model, Weights
 
 IDLE = 300  # seconds a model stays loaded without requests
 START = 300  # seconds a model may take to load
 CONNECT = 10  # seconds to reach an address before trying the next one
-GIVEN = frozenset({"-m", "--host", "--port", "-c", "-ngl"})  # the options every llama-server is started with
+GIVEN = frozenset({"-m", "--alias", "--host", "--port", "-c", "-ngl"})  # the options every llama-server is started with
 
 
 class Busy(Exception):
@@ -50,37 +50,41 @@ class Files:
         self.root = root
         root.mkdir(parents=True, exist_ok=True)
 
-    def path(self, model: Model) -> Path:
-        return self.root / f"{model.sha256}.gguf"
+    def path(self, weights: Weights) -> Path:
+        return self.root / f"{weights.sha256}.gguf"
 
-    def marker(self, model: Model) -> Path:
+    def marker(self, weights: Weights) -> Path:
         """Written once the file's sha256 is checked."""
-        return self.root / f"{model.sha256}.gguf.sha256"
+        return self.root / f"{weights.sha256}.gguf.sha256"
 
-    def ready(self, model: Model) -> bool:
-        path, marker = self.path(model), self.marker(model)
+    def ready(self, weights: Weights) -> bool:
+        path, marker = self.path(weights), self.marker(weights)
         return (
             path.exists()
-            and path.stat().st_size == model.bytes
+            and path.stat().st_size == weights.bytes
             and marker.exists()
-            and marker.read_text().strip() == model.sha256
+            and marker.read_text().strip() == weights.sha256
         )
 
-    def partial(self, model: Model) -> Path:
+    def complete(self, model: Model) -> bool:
+        """Whether every file of the model, its draft model's included, is here and checked."""
+        return all(self.ready(weights) for weights in model.files)
+
+    def partial(self, weights: Weights) -> Path:
         """Where the file is written while it downloads."""
-        return self.root / f"{model.sha256}.gguf.part"
+        return self.root / f"{weights.sha256}.gguf.part"
 
-    def size(self, model: Model) -> int:
+    def size(self, weights: Weights) -> int:
         """Bytes the model's file, or its unfinished download, takes here."""
-        return sum(path.stat().st_size for path in (self.path(model), self.partial(model)) if path.exists())
+        return sum(path.stat().st_size for path in (self.path(weights), self.partial(weights)) if path.exists())
 
-    def downloading(self, model: Model) -> bool:
-        return _locked(self.root / f"{model.sha256}.gguf.lock")
+    def downloading(self, weights: Weights) -> bool:
+        return _locked(self.root / f"{weights.sha256}.gguf.lock")
 
-    def delete(self, model: Model) -> None:
+    def delete(self, weights: Weights) -> None:
         """Deletes the model's file, its mark and its unfinished download. A llama-server that loaded the file keeps
         reading it until it stops."""
-        for path in (self.path(model), self.marker(model), self.partial(model)):
+        for path in (self.path(weights), self.marker(weights), self.partial(weights)):
             path.unlink(missing_ok=True)
 
     def prune(self, removed: set[str]) -> list[str]:
@@ -98,18 +102,18 @@ class Files:
         return deleted
 
     def held(self, models: tuple[Model, ...]) -> int:
-        """Bytes the catalogue's files take on this device, the downloaded part of an unfinished one included."""
+        """Bytes the files of `models` take on this device, the downloaded part of an unfinished one included."""
         total = 0
-        for model in {model.sha256: model for model in models}.values():
-            if self.ready(model):
-                total += model.bytes
-            elif self.partial(model).exists():
-                total += self.partial(model).stat().st_size
+        for weights in {weights.sha256: weights for model in models for weights in model.files}.values():
+            if self.ready(weights):
+                total += weights.bytes
+            elif self.partial(weights).exists():
+                total += self.partial(weights).stat().st_size
         return total
 
     async def fetch(
         self,
-        model: Model,
+        weights: Weights,
         session: ClientSession,
         url: str,
         progress: Callable[[int, int], None] | None = None,
@@ -117,18 +121,18 @@ class Files:
     ) -> None:
         """Downloads the model's file from `url` and keeps it only if its sha256 is the catalogue's. An interrupted
         download goes on from where it stopped, when the source serves the rest alone."""
-        path, partial = self.path(model), self.partial(model)
+        path, partial = self.path(weights), self.partial(weights)
         with path.with_name(path.name + ".lock").open("w") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise Downloading(model.name) from None
-            if self.ready(model):
+                raise Downloading(weights.file) from None
+            if self.ready(weights):
                 return
-            if partial.exists() and partial.stat().st_size > model.bytes:
+            if partial.exists() and partial.stat().st_size > weights.bytes:
                 partial.unlink()
             digest, done = await asyncio.to_thread(_hashed, partial)
-            if done < model.bytes:
+            if done < weights.bytes:
                 headers = {"Range": f"bytes={done}-"} if done else {}
                 timeout = ClientTimeout(total=None, sock_connect=CONNECT, sock_read=120)
                 async with session.get(url, headers=headers, timeout=timeout, **options) as response:
@@ -138,19 +142,21 @@ class Files:
                     with partial.open("ab" if done else "wb") as out:
                         async for chunk in response.content.iter_chunked(1 << 20):
                             done += len(chunk)
-                            if done > model.bytes:  # the disk it would fill is the owner's
+                            if done > weights.bytes:  # the disk it would fill is the owner's
                                 out.close()
                                 partial.unlink()
-                                raise ValueError(f"{model.file}: the source sends more than its {model.bytes} bytes")
+                                raise ValueError(
+                                    f"{weights.file}: the source sends more than its {weights.bytes} bytes"
+                                )
                             digest.update(chunk)
                             out.write(chunk)
                             if progress:
-                                progress(done, model.bytes)
-            if digest.hexdigest() != model.sha256:
+                                progress(done, weights.bytes)
+            if digest.hexdigest() != weights.sha256:
                 partial.unlink()
-                raise ValueError(f"{model.file}: sha256 {digest.hexdigest()} is not the catalogue's {model.sha256}")
+                raise ValueError(f"{weights.file}: sha256 {digest.hexdigest()} is not the catalogue's {weights.sha256}")
             partial.replace(path)
-            self.marker(model).write_text(model.sha256 + "\n")
+            self.marker(weights).write_text(weights.sha256 + "\n")
 
 
 def _locked(lock: Path) -> bool:
@@ -227,12 +233,15 @@ def required(binary: str) -> tuple[str, frozenset[str]]:
 
 def _options(listed: str) -> frozenset[str]:
     """The options a llama-server's help lists, each in the column that begins an entry, less those it says were
-    removed: names in the descriptions are left out."""
+    removed: names in the descriptions are left out. The kinds of speculative decoding it lists beside --spec-type
+    are known as "--spec-type <kind>"."""
     known: set[str] = set()
     for entry in re.split(r"\n(?=-)", listed):
         if entry.startswith("-") and "has been removed" not in entry:
             column = re.split(r" {2,}(?=[^\s-])|\n", entry, maxsplit=1)[0]  # spaces before the description
             known |= set(re.findall(r"(?<![\w-])--?[a-z][a-z0-9-]*", column))
+            if kinds := re.search(rf"(?<![\w-]){SPECULATIVE} ([a-z0-9-]+(?:,[a-z0-9-]+)+)", column):
+                known |= {f"{SPECULATIVE} {kind}" for kind in kinds.group(1).split(",")}
     return frozenset(known)
 
 
@@ -328,7 +337,10 @@ class Servers:
             process = await asyncio.create_subprocess_exec(
                 self.binary,
                 "-m",
-                str(self.files.path(model)),
+                str(self.files.path(model.weights)),
+                # Answers name the model by its catalogue name, never by the path of its file on this device.
+                "--alias",
+                model.name,
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -340,6 +352,7 @@ class Servers:
                 # The prompts llama-server keeps in memory besides its slots are not in the model's memory: none.
                 *(("--cache-ram", "0") if "--cache-ram" in self.options else ()),
                 *model.flags,
+                *((DRAFT, str(self.files.path(model.draft))) if model.draft else ()),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=log,
                 stderr=log,

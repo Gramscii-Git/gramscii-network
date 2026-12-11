@@ -103,11 +103,12 @@ class Door:
     async def file(self, request: web.Request) -> web.StreamResponse:
         """A model file, for a member that downloads it from the server."""
         agent = self.agent
-        model = agent.catalogue.by_sha256(request.match_info["sha256"])
-        if model is None:
+        held = agent.catalogue.holding(request.match_info["sha256"])
+        if held is None:
             return error(404, "the catalogue has no such file", "not_found")
-        if agent.files.ready(model):
-            return web.FileResponse(agent.files.path(model))
+        model, weights = held
+        if agent.files.ready(weights):
+            return web.FileResponse(agent.files.path(weights))
         if model.name not in agent.keeper.mirroring and time.monotonic() >= agent.keeper.waiting.get(model.name, 0):
             agent.later(agent.keeper.mirror(model))
         return error(503, f"the server is still fetching {model.name}", "preparing")

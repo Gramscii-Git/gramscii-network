@@ -74,7 +74,9 @@ class Agent:
 
     def ready(self) -> list[str]:
         """The models this device can serve now: their files are here and its llama-server knows their options."""
-        return [model.name for model in self.catalogue.models if self.files.ready(model) and self.servers.runs(model)]
+        return [
+            model.name for model in self.catalogue.models if self.files.complete(model) and self.servers.runs(model)
+        ]
 
     def options(self) -> frozenset[str]:
         """The options a catalogue may carry that this device's llama-server knows."""
@@ -392,7 +394,7 @@ class Agent:
                 continue
             for name in self.plan.holds.get(self.me.device, ()):
                 model = self.catalogue.get(name)
-                if model and not self.files.ready(model) and time.monotonic() >= self.keeper.waiting.get(name, 0):
+                if model and not self.files.complete(model) and time.monotonic() >= self.keeper.waiting.get(name, 0):
                     await self.keeper.download(model)
                     break
 

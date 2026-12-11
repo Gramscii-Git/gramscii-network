@@ -1,7 +1,7 @@
 import random
 from dataclasses import replace
 
-from gramscii_network.catalogue import HUB, Model
+from gramscii_network.catalogue import HUB, Model, Weights
 from gramscii_network.hardware import GIB, Hardware, disk_budget, memory_budget
 from gramscii_network.placement import Device, Plan, plan
 
@@ -105,8 +105,22 @@ def test_a_device_that_does_not_download_holds_only_the_files_it_has():
 def test_no_device_takes_a_model_whose_options_its_llama_server_does_not_know():
     fast = replace(MODELS[0], name="fast", flags=("--spec-type", "ngram-mod"))
     older = Device("older", "metal", 64 * GIB, 200 * GIB)  # the larger, whose llama-server does not know --spec-type
-    newer = Device("newer", "metal", 8 * GIB, 200 * GIB, options=frozenset({"--spec-type"}))
+    newer = Device("newer", "metal", 8 * GIB, 200 * GIB, options=frozenset({"--spec-type", "--spec-type ngram-mod"}))
     placed = plan([older, newer], (fast, MODELS[1]))
     assert "fast" in placed.holds["newer"] and "fast" not in placed.holds["older"]
     assert MODELS[1].name in placed.holds["older"]
     assert plan([older], (fast,)).homeless == ("fast",)
+
+
+def test_a_draft_model_takes_memory_and_disk_with_its_model_and_needs_its_option():
+    url = f"{HUB}/example/draft-GGUF/resolve/{'a' * 40}/draft.gguf"
+    drafted = replace(
+        MODELS[1], name="drafted", flags=("--spec-type", "draft-simple"), draft=Weights(url, "1" * 64, GIB, 0)
+    )
+    options = frozenset({"--spec-type", "--spec-type draft-simple", "--spec-draft-model"})
+    assert drafted.size == MODELS[1].bytes + GIB and drafted.memory > MODELS[1].memory + GIB
+    tight = Device("tight", "metal", 64 * GIB, MODELS[1].bytes + GIB // 2, options=options)  # room for one file
+    roomy = Device("roomy", "metal", 64 * GIB, 200 * GIB, options=options)
+    older = Device("older", "metal", 64 * GIB, 200 * GIB, options=options - {"--spec-draft-model"})
+    assert plan([tight], (drafted,)).homeless == ("drafted",)
+    assert plan([roomy, older], (drafted,)).holds == {"roomy": ("drafted",), "older": ()}

@@ -322,7 +322,7 @@ class Serving:
             return asked
         model, body, _ = asked
         name, tokens = agent.machine.name, Tokens()
-        if not agent.files.ready(model):
+        if not agent.files.complete(model):
             refusal = error(404, f"{name} does not hold {model.name}", "model_not_found")
         elif not agent.lending():
             refusal = error(503, f"{name} is busy with its owner's work", "busy")

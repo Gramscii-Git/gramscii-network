@@ -42,12 +42,12 @@ def plan(devices: list[Device], models: tuple[Model, ...]) -> Plan:
             return False
         if not model.options <= device.options:
             return False
-        return free[device.id][0] >= model.memory and free[device.id][1] >= model.bytes
+        return free[device.id][0] >= model.memory and free[device.id][1] >= model.size
 
     def put(device: Device, model: Model) -> None:
         holds[device.id].add(model.name)
         free[device.id][0] -= model.memory
-        free[device.id][1] -= model.bytes
+        free[device.id][1] -= model.size
 
     homeless = []
     for model in models:

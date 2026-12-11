@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.7.1** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.7.2** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -114,7 +114,8 @@ devices:
      conversation is the one its app names, with `prompt_cache_key` in the body or the `X-Session-Affinity` header,
      as Pi does; otherwise its messages up to the first of the user, which each of its requests repeats. A device
      whose slots are all taken passes the request to another copy; when no copy has a slot free, the request waits
-     in the queue of the first. The body of a request goes on as the app sent it.
+     in the queue of the first. The body of a request goes on as the app sent it, and its answer names the model
+     as the catalogue does, never by the path of its file on the device that answered.
    - **When it cannot answer**, because it has no memory free for the model now, or another device declines, the
      request goes to the next free device that holds the model. A device that does not answer at one of its
      addresses within 10 seconds is asked at the next one. While the devices that hold the model are busy, for
@@ -148,7 +149,10 @@ layer. The figure is an upper bound for models whose layers see only a window of
 llama-server on Qwen3-Embedding-0.6B, the cache took 448 MiB at 4,096 tokens and 7,168 MiB at 65,536, as `add`
 computes; the buffers took about 90 MiB, so the estimate stays about 0.45 GiB above what that model uses. Recent
 llama-servers also keep past prompts in memory besides their slots, up to 8 GiB, which the estimate does not count:
-a device starts them with `--cache-ram 0` wherever its llama-server knows that option.
+a device starts them with `--cache-ram 0` wherever its llama-server knows that option. A model with a draft model
+counts both: the draft model's file and a tenth more, the cache of the same context and its own buffers, and both
+files on the disk. Measured on Qwen3-1.7B with Qwen3-0.6B as its draft model, at 8,192 tokens: 2.5 GB of weights and
+1.9 GB for the cache of both and the buffers, 4.4 GB against the 5.7 GB `add` computes.
 
 Example, two devices and four models:
 
@@ -306,7 +310,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.7.1/gramscii_network-0.7.1-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.7.2/gramscii_network-0.7.2-py3-none-any.whl
 gramscii-network --version
 ```
 
@@ -356,7 +360,7 @@ server. Where devices cannot find each other's announcements, `invite` prints th
 | `status` | Shows the devices, the models each device's llama-server does not know the options of, the plan and the models without room, and what this device's gateway and door did since it started: the requests of its apps and phones by the device that answered them, those it answered for other devices, with the tokens each answer says it read and wrote, and how many requests went to another copy, waited or were refused. When the device is not running, it shows what fits here alone. |
 | `connect [--model name]` | Prints the settings that point apps and agents at this device's gateway: any app of the OpenAI format, Claude Code, Codex, OpenCode and Pi. |
 | `search <words> [--limit n]` | Lists open GGUF repositories on Hugging Face, most downloaded first. |
-| `add <repository> [--file f] [--name n] [--context tokens] [--arg a] [--plan]` | Adds a model to the network's catalogue, pinned to the repository's current revision and the file's sha256. With `--plan`, it only shows which devices would keep it and download it, and which would stop keeping another model. |
+| `add <repository> [--file f] [--name n] [--context tokens] [--arg a] [--draft repository] [--draft-file f] [--plan]` | Adds a model to the network's catalogue, pinned to the repository's current revision and the file's sha256, with its draft model's file pinned the same way. With `--plan`, it only shows which devices would keep it and download it, and which would stop keeping another model. |
 | `remove <name> [--plan]` | Removes a model from the catalogue. Each device that holds its file deletes it a day after it sees the removal, unless the model was added back. With `--plan`, it only shows which devices would delete its file and how the plan would change. |
 | `models` | Lists the catalogue, what fits on this device, and which devices hold each model. |
 | `download [names]` | Downloads now, with progress: the named models, or this device's share of the plan. |
@@ -383,15 +387,24 @@ The catalogue starts **empty**: the network serves only the models its owners ad
     `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod` or `ngram-cache`, several joined by commas, and the
     sizes `--spec-ngram-mod-n-min`, `--spec-ngram-mod-n-max`, `--spec-ngram-mod-n-match` and
     `--spec-ngram-{simple,map-k,map-k4v}-{size-n,size-m,min-hits}`, in digits.
-- **A device takes a model only if its llama-server knows every option the model's arguments name.** Options change
-  name between versions of llama.cpp: a device whose llama-server does not know one neither keeps the model nor loads
-  it, and its apps get the model from a device that can. `status` shows the version of each device's llama-server.
+- **`--draft`** gives the model a draft model: a small model of the same family, whose tokens the large one checks
+  several at a time, as llama-server's speculative decoding does. Its file is pinned as the model's own, and every
+  device that keeps the model keeps both files. `--draft-file` chooses the file when the repository holds several.
+  `add` names the kind `draft-simple` unless an `--arg` names another draft kind of `--spec-type` (`draft-eagle3`,
+  `draft-dflash`, `draft-dflash2`, `draft-dspark`, `draft-lilicorr`), and `--spec-draft-n-max`, `--spec-draft-n-min`
+  and `--spec-draft-p-min` tune it.
+- **A device takes a model only if its llama-server knows every option the model's arguments name**, and every kind
+  of `--spec-type` they name, as its help lists them. Options and kinds change between versions of llama.cpp: a device
+  whose llama-server does not know one neither keeps the model nor loads it, and its apps get the model from a device
+  that can. `status` shows the version of each device's llama-server and the models it does not know the options of.
 - **One file per model:** models split over several files are not supported yet.
 
 ```bash
 gramscii-network add Qwen/Qwen3-Embedding-0.6B-GGUF --file Qwen3-Embedding-0.6B-Q8_0.gguf \
     --name qwen3-embedding --arg=--embedding
 gramscii-network add <repository> --file <file> --name coder --arg=--spec-type --arg=ngram-mod
+gramscii-network add Qwen/Qwen3-1.7B-GGUF --file Qwen3-1.7B-Q8_0.gguf --name qwen3-1.7b \
+    --draft Qwen/Qwen3-0.6B-GGUF --draft-file Qwen3-0.6B-Q8_0.gguf
 ```
 
 ## Using the network from an app
@@ -505,7 +518,8 @@ order of the exchanges.
 - **Models split over several files.**
 - **Windows.**
 - **Measured speed.** The plan weighs memory, disk and the kind of accelerator, not measured speed.
-- **Speculative decoding with a draft model.** A draft model is a second file, which a catalogue entry cannot name.
+- **A file counted once for every model that needs it.** Two models that share a file, as a model and the one
+  that drafts with it, share it on the disk, but the plan counts it for each.
 - **Prompts kept across a model's restart.** A model that leaves memory after 5 idle minutes loses the prompts its
   llama-server held.
 - **Networks of several segments without a server.** Announcements reach only the local segment; `join --address`
@@ -546,8 +560,13 @@ files with real sha256 digests. They cover:
   sites, and every door reaching only `/v1/` of llama-server;
 - the version and options of llama-server read at the start, its slots read once a model is loaded, and
   `--cache-ram 0` given only to a llama-server that knows it;
-- speculative decoding from n-grams admitted in the catalogue and every other kind refused, and a model whose options
-  a device's llama-server does not know neither placed on that device nor loaded there;
+- speculative decoding from n-grams admitted in the catalogue, a draft model admitted only with one draft kind and a
+  draft kind only with a draft model, and a model whose options or kinds a device's llama-server does not know
+  neither placed on that device nor loaded there;
+- a draft model's file pinned, downloaded from the hub or the server, counted on the disk and in memory, deleted
+  with its model, given to llama-server by the device's own path, and a model served only with its draft model's
+  file here;
+- an answer naming the model as the catalogue does, not by the path of its file on the device that answered;
 - the gateway's wait: for devices whose owner keeps them busy and not for those that never lend, asking again less
   and less often, and bounded even when a device says it is full to a request that may queue;
 - a conversation its app names, by `prompt_cache_key` or `X-Session-Affinity`, sent back to the device that answered

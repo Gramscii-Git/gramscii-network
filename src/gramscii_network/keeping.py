@@ -23,21 +23,25 @@ GRACE = 86400  # seconds a removed model's file stays, so a model removed by mis
 SEEN = "removed.json"  # when this device first saw each removed model removed, kept across restarts
 
 
-def sources(me: identity.Identity, model: catalogue.Model, client_ssl) -> list[tuple[str, dict]]:
-    """Where this device downloads a model's file from, in the order to try: each address of the server for a member,
+def sources(me: identity.Identity, weights: catalogue.Weights, client_ssl) -> list[tuple[str, dict]]:
+    """Where this device downloads a model file from, in the order to try: each address of the server for a member,
     Hugging Face otherwise."""
     if me.role != "member":
-        return [(model.url, {})]
+        return [(weights.url, {})]
     server = me.server
     options = {"ssl": client_ssl, "server_hostname": identity.hostname(server["device"])}
-    return [(f"https://{address}:{server['port']}/files/{model.sha256}", options) for address in server["addresses"]]
+    return [(f"https://{address}:{server['port']}/files/{weights.sha256}", options) for address in server["addresses"]]
 
 
-async def fetch(files: Files, model: catalogue.Model, session: ClientSession, places, progress=None) -> bool:
-    """Downloads the model's file from the first of `places` that can be reached; False when none can."""
+def _sha256s(models) -> set[str]:
+    return {weights.sha256 for model in models for weights in model.files}
+
+
+async def fetch(files: Files, weights: catalogue.Weights, session: ClientSession, places, progress=None) -> bool:
+    """Downloads the file from the first of `places` that can be reached; False when none can."""
     for url, options in places:
         try:
-            await files.fetch(model, session, url, progress, **options)
+            await files.fetch(weights, session, url, progress, **options)
             return True
         except (ClientConnectorError, ConnectionTimeoutError):
             continue
@@ -58,11 +62,11 @@ class Keeper:
         """Deletes the files of the models the catalogue removed that no model it has shares, GRACE after this device
         first saw them removed: the date a removal carries is the clock of whoever removed, and it may be early."""
         agent, now = self.agent, time.time()
-        live = {model.sha256 for model in agent.catalogue.models}
+        live = _sha256s(agent.catalogue.models)
         removed = {
-            model.sha256: self.removed.get(model.sha256, now)
-            for model in agent.catalogue.entries
-            if model.removed and model.sha256 not in live
+            sha256: self.removed.get(sha256, now)
+            for sha256 in _sha256s(model for model in agent.catalogue.entries if model.removed)
+            if sha256 not in live
         }
         if removed != self.removed:
             identity.store(agent.me.root / SEEN, json.dumps(removed).encode(), secret=False)
@@ -78,27 +82,28 @@ class Keeper:
         one may be the copy the network can use. None that this device's share, a llama-server or a download holds."""
         agent, files = self.agent, self.agent.files
         share = {agent.catalogue.get(name) for name in agent.plan.holds.get(agent.me.device, ())}
-        needed = {item.sha256 for item in share if item} | {model.sha256}
-        needed |= {server.model.sha256 for server in agent.servers.running.values()}
-        live = {item.sha256 for item in agent.catalogue.models}
+        needed = _sha256s([*(item for item in share if item), model])
+        needed |= _sha256s(server.model for server in agent.servers.running.values())
+        live = _sha256s(agent.catalogue.models)
         names = {
             name for peer in agent.peers.values() if peer.state and peer.state["lends"] for name in peer.state["ready"]
         }
-        elsewhere = {item.sha256 for item in agent.catalogue.models if item.name in names}
+        elsewhere = _sha256s(item for item in agent.catalogue.models if item.name in names)
         spare = {
-            item.sha256: item
+            weights.sha256: weights
             for item in agent.catalogue.entries
-            if item.sha256 not in needed
-            and (item.sha256 not in live or item.sha256 in elsewhere or not files.ready(item))
+            for weights in item.files
+            if weights.sha256 not in needed
+            and (weights.sha256 not in live or weights.sha256 in elsewhere or not files.ready(weights))
         }
-        rest = model.bytes - files.size(model)
-        for item in sorted(spare.values(), key=lambda item: (item.sha256 in live, -files.size(item))):
+        rest = sum(weights.bytes - files.size(weights) for weights in model.files)
+        for weights in sorted(spare.values(), key=lambda weights: (weights.sha256 in live, -files.size(weights))):
             if hardware.disk_free(files.root) - hardware.DISK_RESERVE >= rest:
                 return True
-            if not files.size(item) or files.downloading(item):
+            if not files.size(weights) or files.downloading(weights):
                 continue
-            files.delete(item)
-            log.info("deleted the file of %s, which this device holds for nothing, for %s", item.name, model.name)
+            files.delete(weights)
+            log.info("deleted %s, which this device holds for nothing, for %s", weights.file, model.name)
         return hardware.disk_free(files.root) - hardware.DISK_RESERVE >= rest
 
     async def download(self, model: catalogue.Model) -> None:
@@ -107,14 +112,15 @@ class Keeper:
             self.waiting[model.name] = time.monotonic() + RETRY
             log.warning("%s waits %d minutes for room on the disk", model.name, RETRY // 60)
             return
-        log.info("downloading %s (%.1f GB)", model.name, model.bytes / 1e9)
+        log.info("downloading %s (%.1f GB)", model.name, model.size / 1e9)
         try:
-            if not await fetch(agent.files, model, agent.session, sources(agent.me, model, agent.client_ssl)):
-                self.waiting[model.name] = time.monotonic() + RETRY
-                log.warning(
-                    "download of %s failed, retrying in %d minutes: no address answers", model.name, RETRY // 60
-                )
-                return
+            for weights in model.files:
+                if not await fetch(agent.files, weights, agent.session, sources(agent.me, weights, agent.client_ssl)):
+                    self.waiting[model.name] = time.monotonic() + RETRY
+                    log.warning(
+                        "download of %s failed, retrying in %d minutes: no address answers", model.name, RETRY // 60
+                    )
+                    return
             log.info("%s is ready", model.name)
         except Downloading:
             pass

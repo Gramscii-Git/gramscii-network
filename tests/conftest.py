@@ -59,6 +59,7 @@ WEIGHTS = {
 # option's own line, an option it says was removed, and an option named only in a description.
 HELP = [
     "-m,    --model FNAME   model path",
+    "-a,    --alias STRING   set model name aliases, comma-separated (to be used by API)",
     "-c,    --ctx-size N   size of the prompt context",
     "-ngl,  --gpu-layers N   layers to store in VRAM",
     "--host HOST   ip address to listen",
@@ -66,9 +67,10 @@ HELP = [
     "-cram, --cache-ram N   maximum cache size in MiB",
     "-np,   --parallel N   server slots",
     "-fa,   --flash-attn [on|off|auto]   set Flash Attention use",
-    "--spec-type none,ngram-simple,ngram-mod",
+    "--spec-type none,draft-simple,ngram-simple,ngram-mod",
     "                      types of speculative decoding, sized by --spec-ngram-mod-n-max for ngram-mod",
     "--draft-max N         the argument has been removed. use --spec-draft-n-max",
+    "--spec-draft-model, -md, --model-draft FNAME   draft model for speculative decoding",
 ]
 
 STAND_IN = textwrap.dedent(f"""\
@@ -82,6 +84,9 @@ STAND_IN = textwrap.dedent(f"""\
     if arguments == ["--help"]:
         sys.exit(print(*HELP, sep="\\n"))
     weights = os.path.basename(arguments[arguments.index("-m") + 1])
+    alias = arguments[arguments.index("--alias" if "--alias" in arguments else "-m") + 1]  # as llama-server names it
+    named = "--spec-draft-model" in arguments
+    draft = {{"draft": os.path.basename(arguments[arguments.index("--spec-draft-model") + 1])}} if named else {{}}
     port = int(arguments[arguments.index("--port") + 1])
     slots = int(arguments[arguments.index("-np") + 1]) if "-np" in arguments else 1
     class Answer(BaseHTTPRequestHandler):
@@ -97,7 +102,8 @@ STAND_IN = textwrap.dedent(f"""\
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             usage = {{"prompt_tokens": 7, "completion_tokens": 3}}
-            self._send({{"weights": weights, "path": self.path, "input": request.get("input"), "usage": usage}})
+            answer = {{"model": alias, "path": self.path, "input": request.get("input"), "usage": usage}}
+            self._send({{"weights": weights, **draft, **answer}})
         def log_message(self, *args):
             pass
     HTTPServer(("127.0.0.1", port), Answer).serve_forever()

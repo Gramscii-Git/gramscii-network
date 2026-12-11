@@ -24,6 +24,7 @@ from gramscii_network import (
     discovery,
     door,
     hardware,
+    hub,
     identity,
     keeping,
     manifest,
@@ -82,7 +83,8 @@ async def test_a_device_without_the_model_gets_the_answer_from_the_one_that_hold
     status, device, body = await a.ask("tiny")
     assert (status, device) == (200, "Mac B")
     usage = {"prompt_tokens": 7, "completion_tokens": 3}
-    assert body == {"weights": f"{tiny.sha256}.gguf", "path": "/v1/embeddings", "input": "ciao", "usage": usage}
+    weights = f"{tiny.sha256}.gguf"  # the answer names the model as the catalogue does, not by its file on Mac B
+    assert body == {"weights": weights, "model": "tiny", "path": "/v1/embeddings", "input": "ciao", "usage": usage}
     assert list(b.servers.running) == ["tiny"] and b.servers.active == 0
 
 
@@ -190,6 +192,23 @@ async def test_add_and_remove_with_plan_say_what_the_plan_would_become_and_chang
     added = await asyncio.to_thread(
         typed, "add", "example/tiny-GGUF", "--file", "small-Q8_0.gguf", "--name", "small", "--arg=-fa=on", "--plan"
     )
+    monkeypatch.setattr(cli.network, "GB", 1)  # sizes in bytes
+    drafted = await asyncio.to_thread(
+        typed,
+        "add",
+        "example/tiny-GGUF",
+        "--file",
+        "small-Q8_0.gguf",
+        "--name",
+        "fast",
+        "--draft",
+        "example/tiny-GGUF",
+        "--draft-file",
+        "tiny-Q4_K_M.gguf",
+        "--plan",
+    )  # the draft kind is named for it
+    both = len(WEIGHTS["small-Q8_0.gguf"]) + len(WEIGHTS["tiny-Q4_K_M.gguf"])
+    assert f"Mac A would keep fast, downloading {both}.0 GB" in drafted and "Mac B would keep fast" in drafted
     assert "Mac A would keep small, downloading" in added and "Mac B would keep small, downloading" in added
     removed = await asyncio.to_thread(typed, "remove", "tiny", "--plan")
     assert "Mac B would delete the file of tiny a day after seeing it removed." in removed
@@ -321,6 +340,93 @@ async def test_a_device_whose_llama_server_does_not_know_a_model_s_options_neith
             lines.setdefault(line.split(" [")[0].strip(), line)
     assert lines["Mac B"].endswith("; its llama-server does not know the options of: tiny")
     assert "does not know" not in lines["Mac A"]
+
+
+async def test_a_model_with_a_draft_model_has_both_files_downloaded_and_drafts_with_the_device_s_copy(mesh, fake_hub):
+    a, b, tiny = mesh
+    async with ClientSession() as session:
+        draft = await hub.weights(session, "example/tiny-GGUF", "small-Q8_0.gguf")
+    drafted = replace(tiny, flags=("--spec-type", "draft-simple"), changed=catalogue.now(), draft=draft)
+    for node in (a, b):
+        node.agent.catalogue = node.agent.catalogue.put(drafted)
+    await b.agent.keeper.download(drafted)
+    assert sorted(fake_hub) == sorted([tiny.file, draft.file]) and b.files.complete(drafted)
+    await a.agent._mesh_round()
+    status, device, body = await a.ask("tiny")
+    assert (status, device) == (200, "Mac B") and body["draft"] == f"{draft.sha256}.gguf"
+
+
+async def _drafted(tiny, **fields):
+    """Tiny with a draft model: small's file."""
+    async with ClientSession() as session:
+        draft = await hub.weights(session, "example/tiny-GGUF", "small-Q8_0.gguf")
+    return replace(tiny, flags=("--spec-type", "draft-simple"), changed=catalogue.now(), draft=draft, **fields)
+
+
+async def test_a_device_with_a_model_s_own_file_alone_downloads_its_draft_model_before_serving_it(
+    mesh, fake_hub, monkeypatch
+):
+    a, b, tiny = mesh
+    await b.agent.keeper.download(tiny)  # the model's own file, from before it drafted
+    drafted = await _drafted(tiny)
+    for node in (a, b):
+        node.agent.catalogue = node.agent.catalogue.put(drafted)
+    assert "tiny" not in b.agent.ready()
+    said = b.agent.ready
+    monkeypatch.setattr(b.agent, "ready", lambda: ["tiny"])  # a state that said it ready
+    await a.agent._mesh_round()
+    status, device, _ = await a.ask("tiny")
+    assert status != 200 and device is None and not b.agent.servers.running  # B loads no model without its draft
+    monkeypatch.setattr(b.agent, "ready", said)
+    b.agent.plan = Plan({b.me.device: ("tiny",)}, ())
+    monkeypatch.setattr(agent, "POLL", 0.01)
+    fetching = asyncio.create_task(b.agent.fetch())
+    try:
+        for _ in range(1000):
+            if b.files.complete(drafted):
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        fetching.cancel()
+    assert b.files.complete(drafted) and fake_hub == [tiny.file, drafted.draft.file]
+
+
+async def test_a_device_deletes_the_draft_model_of_a_removed_model(mesh, fake_hub, monkeypatch):
+    a, _, tiny = mesh
+    drafted = await _drafted(tiny)
+    a.agent.catalogue = a.agent.catalogue.put(drafted)
+    await a.agent.keeper.download(drafted)
+    a.agent.catalogue = a.agent.catalogue.remove("tiny")
+    monkeypatch.setattr(keeping, "GRACE", 0)
+    a.agent.keeper.prune()
+    assert not a.files.path(drafted.weights).exists() and not a.files.path(drafted.draft).exists()
+
+
+async def test_a_device_makes_room_for_a_draft_model_with_the_draft_models_it_holds_for_nothing(
+    mesh, fake_hub, monkeypatch
+):
+    a, b, tiny = mesh
+    new = await _drafted(tiny)
+    unused = replace(new.draft, sha256="d" * 64)  # the draft model of a removed model
+    needed = replace(new.draft, sha256="e" * 64)  # the draft model of a model this device keeps, B too
+    gone = replace(new, name="gone", sha256="c" * 64, draft=unused)
+    kept = replace(new, name="kept", sha256="f" * 64, draft=needed)
+    a.agent.catalogue = a.agent.catalogue.put(new).put(kept).put(gone).remove("gone")
+    await a.agent.keeper.download(tiny)  # the new model's own file is here, its draft model's not yet
+    for weights in (unused, needed, kept.weights):
+        a.files.path(weights).write_bytes(b"0" * weights.bytes)
+        a.files.marker(weights).write_text(weights.sha256)
+    monkeypatch.setattr(b.agent, "ready", lambda: ["kept"])
+    await a.agent._mesh_round()
+    a.agent.plan = Plan({a.me.device: ("tiny", "kept")}, ())
+    room = {"after": new.draft.bytes}  # what deleting the unused draft model frees
+    monkeypatch.setattr(
+        hardware, "disk_free", lambda path: hardware.DISK_RESERVE + room["after"] * (not a.files.path(unused).exists())
+    )
+    assert a.agent.keeper.make_room(new)  # its draft model's bytes are still to come
+    assert not a.files.path(unused).exists() and a.files.ready(needed) and a.files.ready(kept.weights)
+    room["after"] = 0
+    assert not a.agent.keeper.make_room(new) and a.files.ready(needed)  # what its share needs stays
 
 
 async def test_a_device_that_declines_passes_the_request_to_the_next_one(tmp_path, fake_hub, monkeypatch):

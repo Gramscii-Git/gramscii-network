@@ -36,7 +36,7 @@ def test_two_models_whose_files_have_the_same_name_keep_apart(tmp_path):
     files = Files(tmp_path)
     assert files.path(first) != files.path(second) and files.partial(first) != files.partial(second)
     both = catalogue.Catalogue((first, second))
-    assert both.by_sha256("b" * 64) == first and both.by_sha256("d" * 64) == second
+    assert both.holding("b" * 64) == (first, first.weights) and both.holding("d" * 64) == (second, second.weights)
 
 
 async def test_a_repository_with_several_files_asks_which_one(fake_hub):
@@ -130,4 +130,48 @@ def test_speculative_decoding_from_n_grams_is_admitted_and_no_other_kind():
     for flags in refused:
         assert catalogue.imported([_entry(flags=flags)]).entries == (), flags
     model = catalogue.imported([_entry(flags=admitted[1])]).models[0]
-    assert model.options == {"--spec-type", "--spec-ngram-simple-size-n", "--spec-ngram-simple-size-m"}
+    assert model.options == {
+        "--spec-type",
+        "--spec-type ngram-simple",
+        "--spec-type ngram-map-k4v",
+        "--spec-ngram-simple-size-n",
+        "--spec-ngram-simple-size-m",
+    }
+
+
+def test_a_draft_model_is_a_second_file_of_the_entry_named_with_its_kind():
+    url = f"{catalogue.HUB}/example/small-GGUF/resolve/{'c' * 40}/small-Q8_0.gguf"
+    draft = {"url": url, "sha256": "e" * 64, "bytes": 2000, "cache": 128}
+    entry = _entry(name="drafted", flags=["--spec-type", "draft-simple", "--spec-draft-n-max", "8"], draft=draft)
+    model = catalogue.imported([entry]).models[0]
+    assert model.draft == catalogue.Weights(**draft) and [weights.sha256 for weights in model.files] == [
+        "b" * 64,
+        "e" * 64,
+    ]
+    alone = catalogue.imported([_entry()]).models[0]
+    assert (
+        model.size == 3900 + 2000 and model.memory == alone.memory + 2000 * 11 // 10 + 2048 * 128 + 512 * catalogue.MIB
+    )
+    assert {"--spec-draft-model", "--spec-type draft-simple", "--spec-draft-n-max"} <= model.options
+    assert catalogue.imported(catalogue.Catalogue((model,)).export()).models == (model,)
+    refused = [
+        _entry(draft=draft),  # a draft model without a draft kind
+        _entry(flags=["--spec-type", "draft-simple"]),  # a draft kind without a draft model
+        _entry(flags=["--spec-type", "draft-simple,draft-eagle3"], draft=draft),
+        _entry(flags=["--spec-type", "draft-simple"], draft={**draft, "url": "http://192.168.0.1/small-Q8_0.gguf"}),
+        _entry(flags=["--spec-type", "draft-simple"], draft={**draft, "sha256": "not a digest"}),
+        _entry(flags=["--spec-type", "draft-simple"], draft="small-Q8_0.gguf"),
+        _entry(flags=["--spec-type", "draft-simple", "--spec-draft-model", "small-Q8_0.gguf"], draft=draft),
+    ]
+    assert catalogue.imported(refused).entries == ()
+
+
+async def test_a_draft_model_is_pinned_as_the_model_is(fake_hub):
+    async with ClientSession() as session:
+        draft = await hub.weights(session, "example/tiny-GGUF", "small-Q8_0.gguf", "--draft-file")
+        flags = ("--spec-type", "draft-simple")
+        model = await hub.resolve(session, "example/tiny-GGUF", "tiny-Q4_K_M.gguf", "drafted", 2048, flags, draft)
+        with pytest.raises(SystemExit, match="choose one with --draft-file"):
+            await hub.weights(session, "example/tiny-GGUF", None, "--draft-file")
+    assert model.draft.url.endswith(f"/resolve/{REVISION}/small-Q8_0.gguf")
+    assert model.draft.bytes == len(WEIGHTS["small-Q8_0.gguf"]) and fake_hub == []

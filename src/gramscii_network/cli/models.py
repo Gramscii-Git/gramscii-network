@@ -29,19 +29,24 @@ async def search(words: str, limit: int) -> None:
 async def add(args) -> None:
     root = identity.home()
     _editable(root)
+    arguments = tuple(part for argument in args.arg for part in argument.split("=", 1))  # llama-server takes no =
+    if args.draft and not any(kind in argument.split(",") for argument in arguments for kind in catalogue.DRAFTS):
+        arguments += (catalogue.SPECULATIVE, "draft-simple")  # a draft model that drafts on its own
     async with ClientSession() as session:
-        arguments = tuple(part for argument in args.arg for part in argument.split("=", 1))  # llama-server takes no =
-        model = await hub.resolve(session, args.repository, args.file, args.name, args.context, arguments)
+        draft = await hub.weights(session, args.draft, args.draft_file, "--draft-file") if args.draft else None
+        model = await hub.resolve(session, args.repository, args.file, args.name, args.context, arguments, draft)
     current = catalogue.load(root)
     if current.get(model.name):
         raise SystemExit(f"The catalogue already has {model.name!r}: remove it first or choose another --name.")
     if args.plan:
-        print(f"With {model.name} ({gb(model.bytes)} file, about {gb(model.memory)} of memory when loaded):")
+        print(f"With {model.name} ({gb(model.size)} of files, about {gb(model.memory)} of memory when loaded):")
         _preview(root, current.put(model))
         return
     catalogue.save(root, current.put(model))
     print(
-        f"Added {model.name}: {model.file}, {gb(model.bytes)}, about {gb(model.memory)} of memory when loaded,"
+        f"Added {model.name}: {model.file}"
+        + (f" with the draft model {model.draft.file}" if model.draft else "")
+        + f", {gb(model.size)}, about {gb(model.memory)} of memory when loaded,"
         f" pinned to {model.url.split('/resolve/')[1].split('/')[0][:12]} and sha256 {model.sha256[:12]}."
     )
 
@@ -72,9 +77,9 @@ def _preview(root, proposed: catalogue.Catalogue, removed: str | None = None) ->
             "now": asdict(plan([own], current.models)),
             "then": asdict(plan([own], proposed.models)),
             "names": {"this": "This device"},
-            "ready": {"this": [model.name for model in current.models if files.ready(model)]},
+            "ready": {"this": [model.name for model in current.models if files.complete(model)]},
         }
-    sizes = {model.name: model.bytes for model in (*current.models, *proposed.models)}
+    sizes = {model.name: model.size for model in (*current.models, *proposed.models)}
     names, ready = answer["names"], answer["ready"]
     now, then = answer["now"]["holds"], answer["then"]["holds"]
     lines = []
@@ -118,12 +123,13 @@ def list_models(args) -> None:
     for model in entries:
         fits = (
             "fits here"
-            if model.memory <= own.memory and model.bytes <= own.disk + files.held((model,))
+            if model.memory <= own.memory and model.size <= own.disk + files.held((model,))
             else "too large for this device"
         )
         where = f", held by {', '.join(holders[model.name])}" if model.name in holders else ""
-        downloaded = ", downloaded here" if files.ready(model) else ""
-        print(f"  {model.name}: {gb(model.bytes)} file, {gb(model.memory)} loaded, {fits}{downloaded}{where}")
+        downloaded = ", downloaded here" if files.complete(model) else ""
+        draft = f" with the draft model {model.draft.file}" if model.draft else ""
+        print(f"  {model.name}{draft}: {gb(model.size)} of files, {gb(model.memory)} loaded, {fits}{downloaded}{where}")
 
 
 async def download(names: list[str]) -> None:
@@ -146,21 +152,25 @@ async def download(names: list[str]) -> None:
     me = identity.load(root) if (root / "identity.json").exists() else None
     async with ClientSession() as session:
         for model in chosen:
-            if files.ready(model):
+            if files.complete(model):
                 print(f"{model.name}: already here")
                 continue
+            for weights in model.files:
+                name = model.name if weights == model.weights else f"{model.name}'s draft model"
 
-            def progress(done: int, total: int, name=model.name) -> None:
-                sys.stdout.write(f"\r{name}: {100 * done // total}% of {gb(total)}")
-                sys.stdout.flush()
+                def progress(done: int, total: int, name=name) -> None:
+                    sys.stdout.write(f"\r{name}: {100 * done // total}% of {gb(total)}")
+                    sys.stdout.flush()
 
-            places = keeping.sources(me, model, me.context(server=False)) if me else [(model.url, {})]
-            try:
-                if await keeping.fetch(files, model, session, places, progress):
-                    print(f"\r{model.name}: ready, sha256 checked")
-                else:
-                    print(f"{model.name}: no address of the server answers")
-            except Downloading:
-                print(f"{model.name}: another process on this device is downloading it")
+                places = keeping.sources(me, weights, me.context(server=False)) if me else [(weights.url, {})]
+                try:
+                    if await keeping.fetch(files, weights, session, places, progress):
+                        print(f"\r{name}: ready, sha256 checked")
+                    else:
+                        print(f"{name}: no address of the server answers")
+                        break
+                except Downloading:
+                    print(f"{name}: another process on this device is downloading it")
+                    break
     if not chosen:
         print("Nothing to download: the catalogue is empty or gives this device no model.")

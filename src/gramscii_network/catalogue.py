@@ -40,25 +40,36 @@ SETTINGS = frozenset(
     }
 )
 VALUE = re.compile(r"[A-Za-z0-9._-]{1,32}")
-# Speculative decoding that needs no second model: drafts taken from n-grams of the context itself. The other kinds
-# need a draft model's file, which a catalogue entry cannot name.
+# Speculative decoding: drafts taken from n-grams of the context itself, or from a draft model, whose file the entry
+# pins beside the model's own and each device gives llama-server by its own path.
 SPECULATIVE = "--spec-type"
 NGRAMS = frozenset({"ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache"})
+DRAFTS = frozenset({"draft-simple", "draft-eagle3", "draft-dflash", "draft-dflash2", "draft-dspark", "draft-lilicorr"})
+DRAFT = "--spec-draft-model"
 NUMBERS = frozenset(
-    f"--spec-ngram-{name}"
-    for name in (
-        "mod-n-min",
-        "mod-n-max",
-        "mod-n-match",
+    {
+        "--spec-draft-n-max",
+        "--spec-draft-n-min",
         *(
-            f"{kind}-{setting}"
-            for kind in ("simple", "map-k", "map-k4v")
-            for setting in ("size-n", "size-m", "min-hits")
+            f"--spec-ngram-{name}"
+            for name in (
+                "mod-n-min",
+                "mod-n-max",
+                "mod-n-match",
+                *(
+                    f"{kind}-{setting}"
+                    for kind in ("simple", "map-k", "map-k4v")
+                    for setting in ("size-n", "size-m", "min-hits")
+                ),
+            )
         ),
-    )
+    }
 )
 NUMBER = re.compile(r"[0-9]{1,9}")
-ADMITTED = SWITCHES | SETTINGS | NUMBERS | {SPECULATIVE}  # every llama-server option a catalogue may carry
+ARGUMENTS = SWITCHES | SETTINGS | NUMBERS | {SPECULATIVE, "--spec-draft-p-min"}  # the options an entry's arguments name
+KINDS = frozenset(f"{SPECULATIVE} {kind}" for kind in NGRAMS | DRAFTS)  # a kind is known when --spec-type lists it
+# Every option, and kind of speculative decoding, a model of the catalogue may need its llama-server to know.
+ADMITTED = ARGUMENTS | KINDS | {DRAFT}
 SKEW = datetime.timedelta(hours=1)  # how far ahead of this device's clock an entry may be dated
 
 
@@ -67,6 +78,38 @@ MOMENT = "%Y-%m-%dT%H:%M:%S.%fZ"
 
 def now() -> str:
     return datetime.datetime.now(datetime.UTC).strftime(MOMENT)
+
+
+@dataclass(frozen=True)
+class Weights:
+    """A GGUF file pinned to a revision of the hub; its sha256 names it on every device."""
+
+    url: str
+    sha256: str
+    bytes: int
+    cache: int  # bytes the cache of the context takes per token, from the file's header (gguf.py)
+
+    @property
+    def file(self) -> str:
+        return self.url.rsplit("/", 1)[1]
+
+    def memory(self, context: int) -> int:
+        """Memory the weights need while loaded with `context` tokens: the weights with a tenth more, the cache of the
+        whole context, which llama-server allocates when it starts, and llama.cpp's buffers."""
+        return self.bytes * 11 // 10 + context * self.cache + 512 * MIB
+
+    def __post_init__(self) -> None:
+        url = re.fullmatch(
+            re.escape(HUB) + rf"/{_PART}/{_PART}/resolve/[0-9a-f]{{40}}/(?:{_PART}/)*{_PART}\.gguf", self.url
+        )
+        if url is None:
+            raise ValueError(f"{self.url!r} is not a GGUF file pinned to a revision of {HUB}")
+        if not SHA256.fullmatch(self.sha256):
+            raise ValueError(f"{self.sha256!r} is not a sha256 digest")
+        if not (0 < self.bytes <= 1024 * GIB and 0 <= self.cache <= 16 * MIB):
+            raise ValueError(
+                f"{self.file}: {self.bytes} bytes and {self.cache} bytes of cache per token are out of range"
+            )
 
 
 @dataclass(frozen=True)
@@ -80,6 +123,7 @@ class Model:
     flags: tuple[str, ...]
     changed: str  # when this entry was added or removed, UTC; earlier entries come first when memory is short
     removed: bool = False
+    draft: Weights | None = None  # the draft model llama-server drafts with, named by a draft kind of --spec-type
 
     @property
     def moment(self) -> datetime.datetime:
@@ -91,32 +135,43 @@ class Model:
         return self.url.rsplit("/", 1)[1]
 
     @property
+    def weights(self) -> Weights:
+        """The model's own file."""
+        return Weights(self.url, self.sha256, self.bytes, self.cache)
+
+    @property
+    def files(self) -> tuple[Weights, ...]:
+        """Every file the model needs on a device: its own, then its draft model's."""
+        return (self.weights, *([self.draft] if self.draft else []))
+
+    @property
+    def size(self) -> int:
+        """Bytes its files take on a disk."""
+        return sum(weights.bytes for weights in self.files)
+
+    @property
     def options(self) -> frozenset[str]:
-        """The llama-server options its arguments name, which a device's llama-server must know to load it."""
-        return _options(self.flags)
+        """The llama-server options its arguments name, the kinds of speculative decoding among them, and the option
+        that names its draft model: a device's llama-server must know them all to load it."""
+        return _options(self.flags) | ({DRAFT} if self.draft else frozenset())
 
     @property
     def memory(self) -> int:
-        """Memory the model needs while loaded: its weights with a tenth more, the cache of its whole context, which
-        llama-server allocates when it starts, and llama.cpp's buffers."""
-        return self.bytes * 11 // 10 + self.context * self.cache + 512 * MIB
+        """Memory the model needs while loaded: that of its weights and of its draft model's, each with the cache of
+        the whole context."""
+        return sum(weights.memory(self.context) for weights in self.files)
 
     def __post_init__(self) -> None:
         if not NAME.fullmatch(self.name):
             raise ValueError(f"{self.name!r} is not a model name: lowercase letters, digits, '.', '_' and '-'")
-        url = re.fullmatch(
-            re.escape(HUB) + rf"/{_PART}/{_PART}/resolve/[0-9a-f]{{40}}/(?:{_PART}/)*{_PART}\.gguf", self.url
-        )
-        if url is None:
-            raise ValueError(f"{self.url!r} is not a GGUF file pinned to a revision of {HUB}")
-        if not SHA256.fullmatch(self.sha256):
-            raise ValueError(f"{self.sha256!r} is not a sha256 digest")
-        if not (0 < self.bytes <= 1024 * GIB and 0 < self.context <= 1 << 20 and 0 <= self.cache <= 16 * MIB):
+        if not 0 < self.context <= 1 << 20:
+            raise ValueError(f"{self.name}: {self.context} tokens of context are out of range")
+        Weights(self.url, self.sha256, self.bytes, self.cache)  # its file, checked as every file is
+        if len(self.options & {f"{SPECULATIVE} {kind}" for kind in DRAFTS}) != (self.draft is not None):
             raise ValueError(
-                f"{self.name}: {self.bytes} bytes, {self.context} tokens of context and {self.cache} bytes of cache"
-                " per token are out of range"
+                f"{self.name}: a draft model goes with one draft kind of {SPECULATIVE}, and a draft kind with a draft"
+                " model"
             )
-        _options(self.flags)
         if self.moment > datetime.datetime.now(datetime.UTC) + SKEW:
             raise ValueError(f"{self.name} is dated {self.changed}, ahead of this device's clock")
 
@@ -133,8 +188,10 @@ def _options(flags: tuple[str, ...]) -> frozenset[str]:
         if flag in SWITCHES:
             named.add(flag)
             continue
-        if flag in ADMITTED and rest and _admitted(flag, rest.pop(0)):
+        if flag in ARGUMENTS and rest and _admitted(flag, value := rest.pop(0)):
             named.add(flag)
+            if flag == SPECULATIVE:
+                named |= {f"{SPECULATIVE} {kind}" for kind in value.split(",")}
             continue
         raise ValueError(f"the llama-server argument {flag!r} is not one a shared catalogue may carry")
     return frozenset(named)
@@ -142,7 +199,7 @@ def _options(flags: tuple[str, ...]) -> frozenset[str]:
 
 def _admitted(flag: str, value: str) -> bool:
     if flag == SPECULATIVE:
-        return set(value.split(",")) <= NGRAMS
+        return set(value.split(",")) <= NGRAMS | DRAFTS
     return (NUMBER if flag in NUMBERS else VALUE).fullmatch(value) is not None
 
 
@@ -157,7 +214,12 @@ def _model(entry: dict) -> Model:
         tuple(entry["flags"]),
         entry["changed"],
         bool(entry.get("removed", False)),
+        _weights(entry["draft"]) if entry.get("draft") is not None else None,
     )
+
+
+def _weights(entry: dict) -> Weights:
+    return Weights(entry["url"], entry["sha256"], int(entry["bytes"]), int(entry["cache"]))
 
 
 @dataclass(frozen=True)
@@ -176,8 +238,10 @@ class Catalogue:
     def get(self, name: str) -> Model | None:
         return next((model for model in self.models if model.name == name), None)
 
-    def by_sha256(self, sha256: str) -> Model | None:
-        return next((model for model in self.models if model.sha256 == sha256), None)
+    def holding(self, sha256: str) -> tuple[Model, Weights] | None:
+        """A model one of whose files has this sha256, with that file."""
+        found = ((model, weights) for model in self.models for weights in model.files if weights.sha256 == sha256)
+        return next(found, None)
 
     def export(self) -> list[dict]:
         return [asdict(model) for model in self.entries]

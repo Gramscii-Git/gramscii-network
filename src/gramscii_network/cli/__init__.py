@@ -47,6 +47,8 @@ def main() -> None:
         default=[],
         help="a llama-server argument, repeated for each (for example --arg=--embedding or --arg=-fa=on)",
     )
+    command.add_argument("--draft", help="a repository whose GGUF file llama-server drafts with, of the same family")
+    command.add_argument("--draft-file", help="the draft model's GGUF file, when its repository has several")
     command.add_argument("--plan", action="store_true", help="show what the plan would become, changing nothing")
     command.set_defaults(run=lambda a: asyncio.run(add(a)))
     command = commands.add_parser("remove", help="remove a model from the network's catalogue")
