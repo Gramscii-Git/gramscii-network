@@ -13,14 +13,12 @@ from . import identity, manifest, peers
 from .discovery import Seen
 from .peers import Peer
 from .reports import Once
-from .serving import TAIL, error
+from .serving import DEVICE, TAIL, error
 
 if TYPE_CHECKING:
     from .agent import Agent
 
 log = logging.getLogger("gramscii-network")
-
-DEVICE = web.RequestKey("device", str)  # the admitted device a request comes from
 
 
 class Door:

@@ -4,7 +4,9 @@ needs it and stops after IDLE seconds without one, so the owner gets the memory 
 import asyncio
 import fcntl
 import hashlib
+import re
 import socket
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -22,6 +24,10 @@ CONNECT = 10  # seconds to reach an address before trying the next one
 
 class Busy(Exception):
     """The models already serving requests leave no memory for this one."""
+
+
+class Full(Exception):
+    """The model's llama-server answers as many requests as it has slots."""
 
 
 class Failed(Exception):
@@ -182,8 +188,26 @@ class Running:
     process: asyncio.subprocess.Process
     url: str
     active: int = 0
+    slots: int = 1  # requests it answers at once, which it says once loaded
     used: float = field(default_factory=time.monotonic)
     meter: psutil.Process | None = None  # measures the processor time this llama-server takes
+
+
+def probe(binary: str) -> tuple[str, frozenset[str]]:
+    """The version of the llama-server at `binary` and the options it knows; raises OSError when it does not run as
+    one."""
+    try:
+        said = [
+            subprocess.run([binary, option], capture_output=True, text=True, timeout=60)
+            for option in ("--version", "--help")
+        ]
+    except subprocess.SubprocessError as failure:
+        raise OSError(failure) from None
+    version = re.search(r"^version: (.+)$", said[0].stdout + said[0].stderr, re.MULTILINE)
+    if version is None:
+        raise OSError(f"{binary} --version names no version")
+    options = re.findall(r"(?<![\w-])--?[a-z][a-z0-9-]*", said[1].stdout + said[1].stderr)
+    return version.group(1).strip(), frozenset(options)
 
 
 class Servers:
@@ -193,6 +217,7 @@ class Servers:
         self.files = files
         self.budget = budget
         self.binary = binary
+        self.version, self.options = probe(binary)
         self.logs = logs
         self.running: dict[str, Running] = {}
         self.locks: dict[str, asyncio.Lock] = {}
@@ -216,13 +241,16 @@ class Servers:
                 continue
         return total
 
-    async def acquire(self, model: Model) -> str:
+    async def acquire(self, model: Model, queue: bool = True) -> str:
         """The address of a llama-server serving `model`, counted as busy until `release`. Raises Busy when the
-        memory it needs is taken by models in use or still loading."""
+        memory it needs is taken by models in use or still loading, and Full, unless the request may `queue` behind
+        the others, when every slot of the llama-server is taken."""
         async with self.locks.setdefault(model.name, asyncio.Lock()):
             server = self.running.get(model.name)
             if server is None or server.process.returncode is not None:
                 server = await self._start(model)
+            elif server.active >= server.slots and not queue:
+                raise Full(model.name)
             else:
                 server.active += 1
             server.used = time.monotonic()
@@ -275,6 +303,8 @@ class Servers:
                 str(model.context),
                 "-ngl",
                 "999",
+                # The prompts llama-server keeps in memory besides its slots are not in the model's memory: none.
+                *(("--cache-ram", "0") if "--cache-ram" in self.options else ()),
                 *model.flags,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=log,
@@ -289,6 +319,7 @@ class Servers:
         return Running(model, process, f"http://127.0.0.1:{port}", active=1, meter=meter)
 
     async def _loaded(self, server: Running) -> None:
+        """Waits until llama-server has loaded the model, then reads how many requests it answers at once."""
         deadline = time.monotonic() + START
         async with ClientSession(timeout=ClientTimeout(total=5)) as session:
             while time.monotonic() < deadline:
@@ -298,11 +329,22 @@ class Servers:
                 try:
                     async with session.get(f"{server.url}/health") as response:
                         if response.status == 200:
-                            return
+                            break
                 except ClientError:
                     pass
                 await asyncio.sleep(0.5)
-        raise Failed(f"{server.model.name} did not load within {START} seconds")
+            else:
+                raise Failed(f"{server.model.name} did not load within {START} seconds")
+            try:
+                async with session.get(f"{server.url}/props") as response:
+                    slots = (await response.json())["total_slots"]
+            except (ClientError, ValueError, KeyError, TypeError) as wrong:
+                raise Failed(
+                    f"llama-server did not say how many requests {server.model.name} takes: {wrong!r}"
+                ) from None
+        if not isinstance(slots, int) or isinstance(slots, bool) or slots < 1:
+            raise Failed(f"llama-server says {server.model.name} takes {slots!r} requests at once")
+        server.slots = slots
 
     async def _stop(self, server: Running) -> None:
         self.running.pop(server.model.name, None)

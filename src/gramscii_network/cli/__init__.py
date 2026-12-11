@@ -4,6 +4,7 @@ import argparse
 import asyncio
 
 from .. import __version__
+from .agents import connect
 from .models import add, download, list_models, remove, search
 from .network import create, devices, invite, join, phone, revoke, start, status
 
@@ -28,6 +29,9 @@ def main() -> None:
     command.add_argument("--yes", action="store_true", help="do not ask before going ahead")
     command.set_defaults(run=lambda a: asyncio.run(revoke(a.device, a.yes)))
     commands.add_parser("status", help="what the network holds, or what fits here").set_defaults(run=status)
+    command = commands.add_parser("connect", help="the settings that point apps and agents at this device's gateway")
+    command.add_argument("--model", help="the model the settings name; the first the gateway serves by default")
+    command.set_defaults(run=connect)
     command = commands.add_parser("search", help="find open GGUF models on Hugging Face")
     command.add_argument("words")
     command.add_argument("--limit", type=int, default=10)
@@ -43,9 +47,11 @@ def main() -> None:
         default=[],
         help="a llama-server argument, repeated for each (for example --arg=--embedding)",
     )
+    command.add_argument("--plan", action="store_true", help="show what the plan would become, changing nothing")
     command.set_defaults(run=lambda a: asyncio.run(add(a)))
     command = commands.add_parser("remove", help="remove a model from the network's catalogue")
     command.add_argument("name")
+    command.add_argument("--plan", action="store_true", help="show what the plan would become, changing nothing")
     command.set_defaults(run=remove)
     commands.add_parser("models", help="the catalogue, and what fits on this device").set_defaults(run=list_models)
     command = commands.add_parser("download", help="download models now (by default, this device's share)")

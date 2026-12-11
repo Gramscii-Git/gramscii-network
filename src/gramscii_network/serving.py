@@ -1,20 +1,30 @@
-"""How this device answers a request for a model: from itself when it holds the model and has the memory for it,
-otherwise, through the gateway, from a free device that holds it. A device that refuses before answering, because it
-is busy, cannot load the model or no longer holds it, passes the request to the next one. The gateway listens on
-127.0.0.1 only, for the apps of this device, and answers no page of a browser but this device's own; the requests of
-other devices arrive through the peer door, which hands them to `lend`."""
+"""How this device answers a request for a model: from a device that holds the model and has a slot free for it,
+this device first when it holds it, otherwise, through the gateway, the best free device; the device that answered a
+conversation last comes before them all, since its llama-server still holds that conversation's prompt. When every
+copy's slots are taken, the request waits in the first that takes it. A device that refuses before answering, because
+it is busy, cannot load the model or no longer holds it, passes the request to the next one; when the devices that
+hold the model are busy, the request waits a while before it is refused. The gateway listens on 127.0.0.1 only, for
+the apps of this device, and answers no page of a browser but this device's own; the requests of other devices arrive
+through the peer door, which hands them to `lend`. The gateway also says what the plan would become with another
+catalogue, for `add --plan` and `remove --plan`."""
 
+import asyncio
+import hashlib
 import json
 import logging
+import time
+from collections import OrderedDict
+from dataclasses import asdict
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from aiohttp import ClientConnectorError, ClientTimeout, ConnectionTimeoutError, web
 
 from . import catalogue, identity
-from .backend import CONNECT, Busy, Failed
+from .backend import CONNECT, Busy, Failed, Full
+from .ledger import Ledger, Tokens
 from .peers import Peer
-from .placement import RANK
+from .placement import RANK, plan
 from .reports import Once
 
 if TYPE_CHECKING:
@@ -23,19 +33,30 @@ if TYPE_CHECKING:
 log = logging.getLogger("gramscii-network")
 
 
-def error(status: int, message: str, kind: str) -> web.Response:
-    """A refusal in the shape /v1 clients read."""
-    return web.json_response({"error": {"message": message, "type": kind}}, status=status)
+def error(status: int, message: str, kind: str, retry: int | None = None) -> web.Response:
+    """A refusal in the shape /v1 clients read; `retry`, the seconds after which asking again may be answered."""
+    headers = {} if retry is None else {"Retry-After": str(retry)}
+    return web.json_response({"error": {"message": message, "type": kind}}, status=status, headers=headers)
 
 
 LOCAL = frozenset({"127.0.0.1", "localhost"})  # the host names under which this device's apps reach the gateway
 # The path of a request for a model, after /v1/: words and slashes only, so it stays under /v1/ of llama-server.
 TAIL = "{tail:[a-z0-9_-]+(?:/[a-z0-9_-]+)*}"
-DECLINED = ("busy", "failed", "model_not_found")  # the refusals of `lend`, given before any work on the request
+DECLINED = ("busy", "full", "failed", "model_not_found")  # the refusals of `lend`, given before any work on the request
+QUEUE = "X-Gramscii-Network-Queue"  # "no": the asking device takes a "full" refusal rather than a place in the queue
+WAIT = 30  # seconds a request waits for the busy devices that hold its model before the gateway refuses it
+PAUSE = 1  # seconds between two rounds of asking them
+REMEMBERED = 4096  # the conversations whose last device the gateway remembers
+AFFINITY = "X-Session-Affinity"  # the header in which an app may name a conversation, as Pi does
+DEVICE = web.RequestKey("device", str)  # the admitted device a request through the peer door comes from
 
 
 class Declined(Exception):
-    """A device refused a request before answering it."""
+    """A device refused a request before answering it, or could not be reached: `kind` says which."""
+
+    def __init__(self, kind: str):
+        super().__init__(kind)
+        self.kind = kind
 
 
 def _refusal(body: bytes) -> str | None:
@@ -45,10 +66,31 @@ def _refusal(body: bytes) -> str | None:
         return None
 
 
+def _conversation(model: str, data: dict, named: str | None) -> str | None:
+    """What names a conversation in each of its requests, with the model: the key its app gives it, as
+    `prompt_cache_key` in the body or `named` in the X-Session-Affinity header; else its messages up to the first of
+    the user, which every later request repeats. None for a request of no conversation."""
+    key = data.get("prompt_cache_key")
+    key = key if isinstance(key, str) and key else named
+    if key:
+        opening = ["key", key]
+    else:
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            return None
+        users = [i for i, message in enumerate(messages) if isinstance(message, dict) and message.get("role") == "user"]
+        if not users:
+            return None
+        opening = messages[: users[0] + 1]
+    return hashlib.sha256(json.dumps([model, opening], sort_keys=True).encode()).hexdigest()
+
+
 class Serving:
     def __init__(self, agent: "Agent"):
         self.agent = agent
         self.foreign = Once("pages refused by the gateway")
+        self.recent: OrderedDict[str, str] = OrderedDict()  # conversation -> the device that answered it last
+        self.ledger = Ledger()
 
     @web.middleware
     async def local(self, request: web.Request, handler) -> web.StreamResponse:
@@ -62,20 +104,29 @@ class Serving:
         return await handler(request)
 
     async def _relay(
-        self, request: web.Request, url: str, body: bytes, answered_by: str, declinable: bool = False, **options
+        self,
+        request: web.Request,
+        url: str,
+        body: bytes,
+        answered_by: str,
+        tokens: Tokens,
+        declinable: bool = False,
+        queue: bool = True,
+        **options,
     ) -> web.StreamResponse:
-        """The answer from `url`, streamed as it comes. With `declinable`, a refusal of `lend` raises Declined."""
+        """The answer from `url`, streamed as it comes, its token counts read into `tokens`. With `declinable`, a
+        refusal of `lend` raises Declined."""
         async with self.agent.session.post(
             url,
             data=body,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **({} if queue else {QUEUE: "no"})},
             timeout=ClientTimeout(total=None, sock_connect=CONNECT, sock_read=600),
             **options,
         ) as upstream:
             if declinable and upstream.status in (404, 503):
                 refused = await upstream.read()
-                if _refusal(refused) in DECLINED:
-                    raise Declined(answered_by)
+                if (kind := _refusal(refused)) in DECLINED:
+                    raise Declined(kind)
                 return web.Response(status=upstream.status, body=refused, content_type=upstream.content_type)
             response = web.StreamResponse(
                 status=upstream.status,
@@ -86,17 +137,21 @@ class Serving:
             )
             await response.prepare(request)
             async for chunk in upstream.content.iter_any():
+                tokens.feed(chunk)
                 await response.write(chunk)
             await response.write_eof()
             return response
 
-    async def _serve_here(self, request: web.Request, model: catalogue.Model, body: bytes) -> web.StreamResponse:
-        """The answer of this device's own llama-server; raises Busy when it has no memory for the model now, Failed
-        when llama-server could not load it."""
+    async def _serve_here(
+        self, request: web.Request, model: catalogue.Model, body: bytes, queue: bool, tokens: Tokens
+    ) -> web.StreamResponse:
+        """The answer of this device's own llama-server; raises Busy when it has no memory for the model now, Full
+        when its slots are taken and the request may not `queue`, Failed when llama-server could not load it."""
         agent = self.agent
-        url = await agent.servers.acquire(model)
+        url = await agent.servers.acquire(model, queue)
         try:
-            return await self._relay(request, f"{url}/v1/{request.match_info['tail']}", body, agent.machine.name)
+            tail = request.match_info["tail"]
+            return await self._relay(request, f"{url}/v1/{tail}", body, agent.machine.name, tokens)
         finally:
             agent.servers.release(model, url)
 
@@ -105,16 +160,81 @@ class Serving:
         lenders = [p for p in peers if p.state and p.state["lending"] and model.name in p.state["ready"]]
         return sorted(lenders, key=lambda p: (RANK[p.state["accelerator"]], p.state["active"], p.state["device"]))
 
-    async def _request(self, request: web.Request) -> tuple[catalogue.Model | None, bytes, web.Response | None]:
+    def _holders(self, model: catalogue.Model, here: bool, last: str | None) -> list[tuple[str, Peer | None]]:
+        """The devices to ask, with the peer each is (None for this device): this device when it may answer and holds
+        the model, then the free devices that hold it, best first; `last`, which answered the conversation last,
+        before them all."""
+        holders: list[tuple[str, Peer | None]] = (
+            [(self.agent.me.device, None)] if here and self.agent.files.ready(model) else []
+        )
+        holders += [(peer.seen.device, peer) for peer in self._lenders(model)]
+        return sorted(holders, key=lambda holder: holder[0] != last)
+
+    async def _ask(
+        self,
+        request: web.Request,
+        model: catalogue.Model,
+        body: bytes,
+        peer: Peer | None,
+        queue: bool,
+        tokens: Tokens,
+    ) -> web.StreamResponse:
+        """The answer of `peer`, of this device when None; raises Declined when it refuses before answering or no
+        address of it can be reached."""
+        if peer is None:
+            try:
+                return await self._serve_here(request, model, body, queue, tokens)
+            except Full:
+                raise Declined("full") from None
+            except Busy:
+                raise Declined("busy") from None
+            except Failed as failure:
+                log.warning("%s: asking the network", failure)
+                raise Declined("failed") from None
+        for address in peer.seen.addresses:
+            try:
+                return await self._relay(
+                    request,
+                    f"https://{address}:{peer.seen.port}/v1/{request.match_info['tail']}",
+                    body,
+                    peer.state["name"],
+                    tokens,
+                    declinable=True,
+                    queue=queue,
+                    ssl=self.agent.client_ssl,
+                    server_hostname=identity.hostname(peer.seen.device),
+                )
+            except (ClientConnectorError, ConnectionTimeoutError) as failure:
+                log.warning("%s did not answer at %s for %s: %s", peer.state["name"], address, model.name, failure)
+            except Declined as refusal:
+                if refusal.kind in ("failed", "model_not_found"):
+                    log.info(
+                        "%s declined %s (%s): asking the next device", peer.state["name"], model.name, refusal.kind
+                    )
+                raise
+        raise Declined("unreachable")
+
+    def _remember(self, conversation: str | None, device: str) -> None:
+        if conversation is not None:
+            self.recent[conversation] = device
+            self.recent.move_to_end(conversation)
+            while len(self.recent) > REMEMBERED:
+                self.recent.popitem(last=False)
+
+    async def _request(self, request: web.Request) -> tuple[catalogue.Model, bytes, dict] | web.Response:
+        """The model a request asks, its body and the body read; a refusal when it names no model of the catalogue."""
         body = await request.read()
         try:
-            name = (await request.json()).get("model")
+            data = json.loads(body)
         except ValueError:
-            return None, body, error(400, "the body is not JSON", "invalid_request_error")
+            return error(400, "the body is not JSON", "invalid_request_error")
+        if not isinstance(data, dict):
+            return error(400, "the body is not a JSON object", "invalid_request_error")
+        name = data.get("model")
         model = self.agent.catalogue.get(name) if isinstance(name, str) else None
         if model is None:
-            return None, body, error(404, f"the network's catalogue has no model {name!r}", "model_not_found")
-        return model, body, None
+            return error(404, f"the network's catalogue has no model {name!r}", "model_not_found")
+        return model, body, data
 
     async def gateway(self, request: web.Request) -> web.StreamResponse:
         """A request of an app of this device."""
@@ -126,52 +246,84 @@ class Serving:
         return await self._answer(request, here=self.agent.lending())
 
     async def _answer(self, request: web.Request, here: bool) -> web.StreamResponse:
-        model, body, refusal = await self._request(request)
-        if refusal:
-            return refusal
-        if here and self.agent.files.ready(model):
-            try:
-                return await self._serve_here(request, model, body)
-            except Busy:
-                log.info("no free memory here for %s now: asking the network", model.name)
-            except Failed as failure:
-                log.warning("%s: asking the network", failure)
-        for peer in self._lenders(model):
-            for address in peer.seen.addresses:
-                try:
-                    return await self._relay(
-                        request,
-                        f"https://{address}:{peer.seen.port}/v1/{request.match_info['tail']}",
-                        body,
-                        peer.state["name"],
-                        declinable=True,
-                        ssl=self.agent.client_ssl,
-                        server_hostname=identity.hostname(peer.seen.device),
-                    )
-                except (ClientConnectorError, ConnectionTimeoutError) as failure:
-                    log.warning("%s did not answer at %s for %s: %s", peer.state["name"], address, model.name, failure)
-                except Declined:
-                    log.info("%s declined %s: asking the next device", peer.state["name"], model.name)
-                    break
+        asked = await self._request(request)
+        if isinstance(asked, web.Response):
+            return asked
+        model, body, data = asked
+        conversation = _conversation(model.name, data, request.headers.get(AFFINITY))
+        events = self.ledger.events
+        started = time.monotonic()
+        deadline = started + WAIT
+        waited = False
+        out: set[str] = set()  # the devices that no longer hold the model, could not load it or could not be reached
+        while True:
+            full: list[tuple[str, Peer | None]] = []  # the devices whose slots are all taken, asked again to queue it
+            busy = False
+            for queue, devices in ((False, self._holders(model, here, self.recent.get(conversation))), (True, full)):
+                for device, peer in devices:
+                    if device in out:
+                        continue
+                    asked_at, tokens = time.monotonic(), Tokens()
+                    try:
+                        response = await self._ask(request, model, body, peer, queue, tokens)
+                    except Declined as refusal:
+                        if refusal.kind == "full":
+                            full.append((device, peer))
+                        elif refusal.kind == "busy":
+                            busy = True
+                        else:
+                            out.add(device)
+                        continue
+                    self._remember(conversation, device)
+                    self.ledger.answered_by(device, tokens)
+                    if queue:
+                        events["queued"] += 1
+                    elif full:
+                        events["elsewhere"] += 1
+                    if waited:
+                        events["waited"] += 1
+                        self.ledger.waited(asked_at - started)
+                    return response
+            left = deadline - time.monotonic()
+            if not busy or left <= 0:
+                break
+            waited = True
+            await asyncio.sleep(min(PAUSE, left))
+        if busy:
+            events["refused_busy"] += 1
+            self.ledger.waited(time.monotonic() - started)
+            return error(503, f"every device that holds {model.name} is busy now", "unavailable", retry=WAIT)
+        events["refused"] += 1
         return error(503, f"no free device on the network holds {model.name} now", "unavailable")
 
     async def lend(self, request: web.Request) -> web.StreamResponse:
-        """A request from another device, through the peer door."""
+        """A request from another device, through the peer door. One that may not queue is refused as "full" when
+        every slot of the model's llama-server is taken."""
         agent = self.agent
-        model, body, refusal = await self._request(request)
-        if refusal:
-            return refusal
+        asked = await self._request(request)
+        if isinstance(asked, web.Response):
+            return asked
+        model, body, _ = asked
+        name, tokens = agent.machine.name, Tokens()
         if not agent.files.ready(model):
-            return error(404, f"{agent.machine.name} does not hold {model.name}", "model_not_found")
-        if not agent.lending():
-            return error(503, f"{agent.machine.name} is busy with its owner's work", "busy")
-        try:
-            return await self._serve_here(request, model, body)
-        except Busy:
-            return error(503, f"{agent.machine.name} has no free memory for {model.name} now", "busy")
-        except Failed as failure:
-            log.warning("%s: the device that asked tries the next one", failure)
-            return error(503, f"{agent.machine.name} could not load {model.name}", "failed")
+            refusal = error(404, f"{name} does not hold {model.name}", "model_not_found")
+        elif not agent.lending():
+            refusal = error(503, f"{name} is busy with its owner's work", "busy")
+        else:
+            try:
+                response = await self._serve_here(request, model, body, request.headers.get(QUEUE) != "no", tokens)
+            except Full:
+                refusal = error(503, f"{name} answers as many requests for {model.name} as it can now", "full")
+            except Busy:
+                refusal = error(503, f"{name} has no free memory for {model.name} now", "busy")
+            except Failed as failure:
+                log.warning("%s: the device that asked tries the next one", failure)
+                refusal = error(503, f"{name} could not load {model.name}", "failed")
+            else:
+                self.ledger.lent_to(request[DEVICE], tokens)
+                return response
+        self.ledger.events["declined"] += 1
+        return refusal
 
     async def models(self, request: web.Request) -> web.Response:
         agent = self.agent
@@ -191,13 +343,19 @@ class Serving:
             }
         )
 
+    def _names(self) -> dict[str, str]:
+        """The name of every device this one knows: itself, those that answer and those away for a while."""
+        agent = self.agent
+        known = [peer.state for peer in agent.peers.values() if peer.state]
+        return {agent.me.device: agent.machine.name} | {
+            state["device"]: state["name"] for state in [*known, *agent.away().values()]
+        }
+
     async def network(self, request: web.Request) -> web.Response:
         agent = self.agent
         known = [peer.state for peer in agent.peers.values() if peer.state]
         away = agent.away()
-        names = {agent.me.device: agent.machine.name} | {
-            state["device"]: state["name"] for state in [*known, *away.values()]
-        }
+        names = self._names()
         return web.json_response(
             {
                 "network": agent.me.network,
@@ -211,6 +369,24 @@ class Serving:
                 ],
                 "homeless": list(agent.plan.homeless),
                 "phones": agent.phones.online(),
+                "requests": self.ledger.export(names),
+            }
+        )
+
+    async def preview(self, request: web.Request) -> web.Response:
+        """The plan the devices would make with the catalogue sent, beside the one they make now, and the models each
+        holds ready. Nothing changes."""
+        try:
+            proposed = catalogue.imported(await request.json())
+        except ValueError:
+            return error(400, "the body is not JSON", "invalid_request_error")
+        devices = self.agent.planned()
+        return web.json_response(
+            {
+                "now": asdict(plan(devices, self.agent.catalogue.models)),
+                "then": asdict(plan(devices, proposed.models)),
+                "names": self._names(),
+                "ready": {device.id: sorted(device.ready) for device in devices},
             }
         )
 
@@ -220,4 +396,5 @@ class Serving:
         app.router.add_get("/v1/models", self.models)
         app.router.add_post(f"/v1/{TAIL}", self.gateway)
         app.router.add_get("/network", self.network)
+        app.router.add_post("/plan", self.preview)
         return app

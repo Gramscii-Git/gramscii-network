@@ -1,10 +1,13 @@
 """The commands as the owner types them."""
 
+import datetime
+import json
 import sys
+import textwrap
 
 import pytest
 
-from gramscii_network import cli, hardware, identity, manifest
+from gramscii_network import catalogue, cli, hardware, identity, manifest
 
 
 def run(monkeypatch, *words: str) -> None:
@@ -37,3 +40,28 @@ def test_phone_sends_the_phone_to_an_address_its_certificate_vouches_for(tmp_pat
     run(monkeypatch, "phone")
     printed = capsys.readouterr().out
     assert "http://192.168.1.5:8473" in printed and "https://192.168.1.5:8472" in printed and "100.101" not in printed
+
+
+def test_connect_gives_each_agent_its_settings_for_this_device_s_gateway(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GRAMSCII_NETWORK_HOME", str(tmp_path / "home"))
+    run(monkeypatch, "create", "casa")
+    moment = datetime.datetime.now(datetime.UTC).strftime(catalogue.MOMENT)
+    url = f"{catalogue.HUB}/example/chat-GGUF/resolve/{'0' * 40}/chat-Q4_K_M.gguf"
+    chat = catalogue.Model("chat", url, "0" * 64, 1 << 30, 32768, 0, (), moment)
+    coder = catalogue.Model("coder", url.replace("chat", "coder"), "1" * 64, 1 << 30, 65536, 0, (), moment)
+    catalogue.save(tmp_path / "home", catalogue.Catalogue(()).put(chat).put(coder))
+    monkeypatch.setattr(cli.agents, "gateway", lambda root, path, sent=None: None)  # the agent does not run
+    capsys.readouterr()
+    run(monkeypatch, "connect")
+    printed = capsys.readouterr().out
+    assert "export OPENAI_BASE_URL=http://127.0.0.1:8471/v1" in printed and "export ANTHROPIC_MODEL=chat" in printed
+    assert 'base_url = "http://127.0.0.1:8471/v1"' in printed and 'wire_api = "responses"' in printed
+    opencode = json.loads(textwrap.dedent(printed.split("opencode.json:\n")[1].split("\n\n")[0]))
+    assert opencode["providers"]["gramscii-network"]["models"]["chat"]["limit"]["context"] == 32768
+    pi = json.loads(textwrap.dedent(printed.split("its\nprompt:\n")[1]))["providers"]["gramscii-network"]
+    assert pi["compat"]["promptCacheKeyMode"] == "enabled" and pi["models"] == [{"id": "chat", "contextWindow": 32768}]
+    run(monkeypatch, "connect", "--model", "coder")
+    printed = capsys.readouterr().out
+    assert "export ANTHROPIC_MODEL=coder" in printed and '"contextWindow": 65536' in printed
+    with pytest.raises(SystemExit, match="no model 'other'"):
+        run(monkeypatch, "connect", "--model", "other")

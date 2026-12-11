@@ -15,12 +15,13 @@ from .reports import Once
 
 # The shape of what devices tell each other. A device of another protocol is neither believed nor counted on: the
 # older one is to be updated.
-PROTOCOL = 1
+PROTOCOL = 2
 FIELDS = {
     "device": str,
     "name": str,
     "kind": str,
     "version": str,
+    "llama": str,
     "network": str,
     "catalogue": str,
     "manifest": str,

@@ -1,13 +1,14 @@
 """The commands about the network's models: search, add, remove, models and download."""
 
 import sys
+from dataclasses import asdict
 
 from aiohttp import ClientSession
 
 from .. import catalogue, hub, identity, keeping
 from ..backend import Downloading, Files
 from ..placement import plan
-from .network import gb, here, running
+from .network import gateway, gb, here, running
 
 
 def _editable(root) -> None:
@@ -33,6 +34,10 @@ async def add(args) -> None:
     current = catalogue.load(root)
     if current.get(model.name):
         raise SystemExit(f"The catalogue already has {model.name!r}: remove it first or choose another --name.")
+    if args.plan:
+        print(f"With {model.name} ({gb(model.bytes)} file, about {gb(model.memory)} of memory when loaded):")
+        _preview(root, current.put(model))
+        return
     catalogue.save(root, current.put(model))
     print(
         f"Added {model.name}: {model.file}, {gb(model.bytes)}, about {gb(model.memory)} of memory when loaded,"
@@ -43,11 +48,58 @@ async def add(args) -> None:
 def remove(args) -> None:
     root = identity.home()
     _editable(root)
-    catalogue.save(root, catalogue.load(root).remove(args.name))
+    proposed = catalogue.load(root).remove(args.name)
+    if args.plan:
+        print(f"Without {args.name}:")
+        _preview(root, proposed, args.name)
+        return
+    catalogue.save(root, proposed)
     print(
         f"Removed {args.name} from the catalogue; a day later each device that holds its file deletes it,"
         " unless it was added back."
     )
+
+
+def _preview(root, proposed: catalogue.Catalogue, removed: str | None = None) -> None:
+    """What the plan would become with `proposed` as the catalogue, by the running agent's devices, or by this device
+    alone when the agent does not run. Nothing changes."""
+    current = catalogue.load(root)
+    answer = gateway(root, "/plan", proposed.export())
+    if answer is None:
+        _, own, files = here(root)
+        answer = {
+            "now": asdict(plan([own], current.models)),
+            "then": asdict(plan([own], proposed.models)),
+            "names": {"this": "This device"},
+            "ready": {"this": [model.name for model in current.models if files.ready(model)]},
+        }
+    sizes = {model.name: model.bytes for model in (*current.models, *proposed.models)}
+    names, ready = answer["names"], answer["ready"]
+    now, then = answer["now"]["holds"], answer["then"]["holds"]
+    lines = []
+    for device in sorted(set(now) | set(then), key=lambda device: names.get(device, device)):
+        before, after = now.get(device, []), then.get(device, [])
+        kept = [
+            name if name in ready.get(device, []) else f"{name}, downloading {gb(sizes[name])}"
+            for name in after
+            if name not in before
+        ]
+        dropped = [name for name in before if name not in after and name != removed]
+        said = [f"would keep {'; '.join(kept)}"] if kept else []
+        said += (
+            [f"would no longer keep {', '.join(dropped)}, whose files stay until its disk is needed"] if dropped else []
+        )
+        if said:
+            lines.append(f"  {names.get(device, device)} {' and '.join(said)}.")
+    homeless = [name for name in answer["then"]["homeless"] if name not in answer["now"]["homeless"]]
+    if homeless:
+        lines.append(f"  No device could take {', '.join(homeless)}.")
+    if removed:
+        holders = sorted(names.get(device, device) for device, held in ready.items() if removed in held)
+        if holders:
+            lines.append(f"  {', '.join(holders)} would delete the file of {removed} a day after seeing it removed.")
+    print("\n".join(lines) or "  The plan would stay as it is.")
+    print("Nothing was changed.")
 
 
 def list_models(args) -> None:

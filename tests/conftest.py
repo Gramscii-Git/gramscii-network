@@ -1,5 +1,5 @@
-"""What the tests share: a stand-in for Hugging Face serving tiny model files, a stand-in for llama-server, and
-devices built from the real agent on loopback."""
+"""What the tests share: a stand-in for Hugging Face serving tiny model files, a stand-in for llama-server, which
+answers one request at a time unless its model names more slots, and devices built from the real agent on loopback."""
 
 import hashlib
 import socket
@@ -60,8 +60,13 @@ STAND_IN = textwrap.dedent(f"""\
     import json, os, sys
     from http.server import BaseHTTPRequestHandler, HTTPServer
     arguments = sys.argv[1:]
+    if arguments == ["--version"]:
+        sys.exit(print("version: 0 (stand-in)", file=sys.stderr))
+    if arguments == ["--help"]:
+        sys.exit(print("-cram, --cache-ram N   maximum cache size in MiB\\n-np,   --parallel N   server slots"))
     weights = os.path.basename(arguments[arguments.index("-m") + 1])
     port = int(arguments[arguments.index("--port") + 1])
+    slots = int(arguments[arguments.index("-np") + 1]) if "-np" in arguments else 1
     class Answer(BaseHTTPRequestHandler):
         def _send(self, body):
             data = json.dumps(body).encode()
@@ -71,10 +76,11 @@ STAND_IN = textwrap.dedent(f"""\
             self.end_headers()
             self.wfile.write(data)
         def do_GET(self):
-            self._send({{"status": "ok"}})
+            self._send({{"total_slots": slots}} if self.path == "/props" else {{"status": "ok"}})
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            self._send({{"weights": weights, "path": self.path, "input": request["input"]}})
+            usage = {{"prompt_tokens": 7, "completion_tokens": 3}}
+            self._send({{"weights": weights, "path": self.path, "input": request.get("input"), "usage": usage}})
         def log_message(self, *args):
             pass
     HTTPServer(("127.0.0.1", port), Answer).serve_forever()
@@ -192,10 +198,14 @@ class Node:
         await self.gateway.close()
         await self.agent.session.close()
 
-    async def ask(self, model: str):
+    async def ask(self, model: str, messages: list | None = None, headers: dict | None = None, **fields):
+        """A request of an app of this device: embeddings, or a chat with `messages` and any other `fields`."""
+        path, fields = (
+            ("chat/completions", {"messages": messages, **fields}) if messages else ("embeddings", {"input": "ciao"})
+        )
         async with ClientSession() as session:
             async with session.post(
-                f"http://127.0.0.1:{self.gateway.port}/v1/embeddings", json={"model": model, "input": "ciao"}
+                f"http://127.0.0.1:{self.gateway.port}/v1/{path}", json={"model": model, **fields}, headers=headers
             ) as response:
                 return response.status, response.headers.get("X-Gramscii-Network-Device"), await response.json()
 

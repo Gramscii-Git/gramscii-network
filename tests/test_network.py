@@ -6,6 +6,7 @@ import fcntl
 import json
 import socket
 import ssl
+import sys
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from yarl import URL
 from gramscii_network import (
     agent,
     catalogue,
+    cli,
     discovery,
     door,
     hardware,
@@ -34,6 +36,27 @@ from gramscii_network.backend import Busy
 from gramscii_network.discovery import Seen
 from gramscii_network.hardware import GIB
 from gramscii_network.placement import Plan
+
+
+@pytest.fixture
+async def trio(tmp_path, fake_hub):
+    """Mac A without the model, and two devices that hold it: the one Mac A asks first, then the other."""
+    tiny = await tiny_model("tiny", "tiny-Q4_K_M.gguf")
+    first = created(tmp_path / "a", "home")
+    others = [paired(tmp_path / name, first, None) for name in ("b", "c")]
+    for me in (first, *others):
+        catalogue.save(me.root, catalogue.Catalogue(()).put(tiny))
+    a = await Node(first, "Mac A").start()
+    lenders = [await Node(me, f"Mac {name}").start() for me, name in zip(others, "BC", strict=True)]
+    for node in lenders:
+        a.agent.seen(node.me.device, Seen(node.me.device, ("127.0.0.1",), node.port))
+        await node.agent.keeper.download(tiny)
+    await a.agent._mesh_round()
+    best = a.agent.serving._lenders(tiny)[0].seen.device
+    first_asked = next(node for node in lenders if node.me.device == best)
+    yield a, first_asked, next(node for node in lenders if node is not first_asked), tiny
+    for node in (a, *lenders):
+        await node.close()
 
 
 @pytest.fixture
@@ -58,7 +81,8 @@ async def test_a_device_without_the_model_gets_the_answer_from_the_one_that_hold
     await a.agent._mesh_round()
     status, device, body = await a.ask("tiny")
     assert (status, device) == (200, "Mac B")
-    assert body == {"weights": f"{tiny.sha256}.gguf", "path": "/v1/embeddings", "input": "ciao"}
+    usage = {"prompt_tokens": 7, "completion_tokens": 3}
+    assert body == {"weights": f"{tiny.sha256}.gguf", "path": "/v1/embeddings", "input": "ciao", "usage": usage}
     assert list(b.servers.running) == ["tiny"] and b.servers.active == 0
 
 
@@ -76,11 +100,147 @@ async def test_a_device_without_memory_for_its_own_model_now_asks_the_network(me
     await b.agent.keeper.download(tiny)
     await a.agent._mesh_round()
 
-    async def no_room(model):
+    async def no_room(model, queue):
         raise Busy(model.name)
 
     monkeypatch.setattr(a.servers, "acquire", no_room)
     assert (await a.ask("tiny"))[:2] == (200, "Mac B")
+
+
+async def test_a_device_whose_slots_are_taken_passes_the_request_to_a_free_copy_and_none_free_queues_it_here(mesh):
+    a, b, tiny = mesh
+    for node in (a, b):
+        await node.agent.keeper.download(tiny)
+    await a.agent._mesh_round()
+    held = await a.servers.acquire(tiny)  # a request of an app of Mac A takes the only slot of its copy
+    assert (await a.ask("tiny"))[:2] == (200, "Mac B")
+    await b.servers.acquire(tiny)  # and one takes Mac B's
+    assert (await a.ask("tiny"))[:2] == (200, "Mac A")  # no copy has a slot free: it waits in Mac A's own
+    assert a.servers.running["tiny"].active == b.servers.running["tiny"].active == 1
+    a.servers.release(tiny, held)
+    async with ClientSession() as session:
+        async with session.get(f"http://127.0.0.1:{a.gateway.port}/network") as response:
+            counts = (await response.json())["requests"]
+    answered = {
+        account["name"]: (account["requests"], account["read"], account["written"]) for account in counts["answered"]
+    }
+    assert answered == {"Mac A": (1, 7, 3), "Mac B": (1, 7, 3)}  # one each, as the stand-in says it read and wrote
+    assert (counts["elsewhere"], counts["queued"]) == (1, 1)
+    lent = b.agent.serving.ledger
+    assert lent.lent[a.me.device].requests == 1 and lent.events["declined"] == 1
+
+
+async def test_a_conversation_goes_back_to_the_device_that_answered_it_while_that_one_has_a_slot_free(
+    trio, monkeypatch
+):
+    a, first_asked, other, tiny = trio
+    opening = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Ciao"}]
+    held = await first_asked.servers.acquire(tiny)
+    assert (await a.ask("tiny", opening))[:2] == (200, other.agent.machine.name)
+    first_asked.servers.release(tiny, held)
+    later = [*opening, {"role": "assistant", "content": "Ciao!"}, {"role": "user", "content": "Come va?"}]
+    assert (await a.ask("tiny", later))[:2] == (200, other.agent.machine.name)
+    assert (await a.ask("tiny", [{"role": "user", "content": "Altro"}]))[:2] == (
+        200,
+        first_asked.agent.machine.name,
+    )
+    await other.servers.acquire(tiny)  # once its slot is taken, the conversation goes on where one is free
+    assert (await a.ask("tiny", later))[:2] == (200, first_asked.agent.machine.name)
+    monkeypatch.setattr(serving, "WAIT", 1)
+    await first_asked.servers.acquire(tiny)  # no copy has a slot free: it waits in the one that answered it
+    assert (await a.ask("tiny", later))[:2] == (200, first_asked.agent.machine.name)
+    assert (await a.ask("tiny"))[0] == 200
+    assert len(a.agent.serving.recent) == 2  # the two conversations: embeddings are of none
+    monkeypatch.setattr(serving, "REMEMBERED", 1)
+    await a.ask("tiny", [{"role": "user", "content": "Ancora"}])
+    assert list(a.agent.serving.recent.values()) == [first_asked.me.device]
+
+
+async def test_a_conversation_its_app_names_goes_back_to_the_device_that_answered_it(trio):
+    a, first_asked, other, tiny = trio
+    held = await first_asked.servers.acquire(tiny)
+    for named in ({"prompt_cache_key": "agent-1"}, {"headers": {"X-Session-Affinity": "agent-2"}}):
+        assert (await a.ask("tiny", [{"role": "user", "content": "Uno"}], **named))[:2] == (
+            200,
+            other.agent.machine.name,
+        )
+    first_asked.servers.release(tiny, held)
+    for named in ({"prompt_cache_key": "agent-1"}, {"headers": {"X-Session-Affinity": "agent-2"}}):
+        # other messages, the same name: the same conversation
+        assert (await a.ask("tiny", [{"role": "user", "content": "Due"}], **named))[:2] == (
+            200,
+            other.agent.machine.name,
+        )
+    assert (await a.ask("tiny", [{"role": "user", "content": "Due"}]))[:2] == (200, first_asked.agent.machine.name)
+
+
+async def test_add_and_remove_with_plan_say_what_the_plan_would_become_and_change_nothing(mesh, monkeypatch, capsys):
+    a, b, tiny = mesh
+    await b.agent.keeper.download(tiny)
+    await a.agent._mesh_round()
+    monkeypatch.setenv("GRAMSCII_NETWORK_HOME", str(a.me.root))
+    monkeypatch.setattr(cli.network, "gateway_port", lambda root: a.gateway.port)
+    kept = (a.me.root / "catalogue.json").read_text()
+
+    def typed(*words: str) -> str:
+        monkeypatch.setattr(sys, "argv", ["gramscii-network", *words])
+        cli.main()
+        return capsys.readouterr().out
+
+    added = await asyncio.to_thread(
+        typed, "add", "example/tiny-GGUF", "--file", "small-Q8_0.gguf", "--name", "small", "--plan"
+    )
+    assert "Mac A would keep small, downloading" in added and "Mac B would keep small, downloading" in added
+    removed = await asyncio.to_thread(typed, "remove", "tiny", "--plan")
+    assert "Mac B would delete the file of tiny a day after seeing it removed." in removed
+    assert "Mac A would delete" not in removed and "Nothing was changed." in removed
+    assert (a.me.root / "catalogue.json").read_text() == kept and [m.name for m in a.agent.catalogue.models] == ["tiny"]
+
+
+async def test_the_gateway_waits_a_while_for_a_busy_device_then_says_when_to_ask_again(mesh, monkeypatch):
+    a, b, tiny = mesh
+    for node in (a, b):
+        await node.agent.keeper.download(tiny)
+    await a.agent._mesh_round()
+    a.servers.binary = "/usr/bin/false"  # Mac A's own copy does not load
+    spawn, spawned = a.servers._spawn, []
+
+    async def counted(model):
+        spawned.append(model.name)
+        return await spawn(model)
+
+    monkeypatch.setattr(a.servers, "_spawn", counted)
+    free = asyncio.Event()
+    monkeypatch.setattr(b.agent, "lending", free.is_set)  # Mac B's owner keeps it busy for a second and a half
+    asyncio.get_running_loop().call_later(1.5, free.set)
+    started = time.monotonic()
+    assert (await a.ask("tiny"))[:2] == (200, "Mac B")
+    assert time.monotonic() - started >= 1.5 and spawned == ["tiny"]  # the copy that did not load is not tried again
+    ledger = a.agent.serving.ledger
+    assert ledger.events["waited"] == 1 and 1.5 <= ledger.longest < serving.WAIT
+    free.clear()
+    monkeypatch.setattr(serving, "WAIT", 1)
+    async with ClientSession() as session:
+        url = f"http://127.0.0.1:{a.gateway.port}/v1/embeddings"
+        async with session.post(url, json={"model": "tiny", "input": "ciao"}) as response:
+            assert response.status == 503 and response.headers["Retry-After"] == "1"
+    assert ledger.events["refused_busy"] == 1
+
+
+async def test_the_gateway_does_not_wait_for_a_model_no_device_can_load(mesh):
+    a, b, tiny = mesh
+    for node in (a, b):
+        await node.agent.keeper.download(tiny)
+        node.servers.binary = "/usr/bin/false"
+    await a.agent._mesh_round()
+    started = time.monotonic()
+    async with ClientSession() as session:
+        url = f"http://127.0.0.1:{a.gateway.port}/v1/embeddings"
+        async with session.post(url, json={"model": "tiny", "input": "ciao"}) as response:
+            assert response.status == 503 and "Retry-After" not in response.headers
+            assert "no free device" in (await response.json())["error"]["message"]
+    assert time.monotonic() - started < serving.WAIT
+    assert a.agent.serving.ledger.events["refused"] == 1 and a.agent.serving.ledger.events["refused_busy"] == 0
 
 
 async def test_a_device_that_declines_passes_the_request_to_the_next_one(tmp_path, fake_hub, monkeypatch):
@@ -125,10 +285,14 @@ async def test_a_device_that_does_not_lend_is_not_asked(tmp_path, fake_hub):
         await b.close()
 
 
-async def test_a_model_outside_the_catalogue_is_refused(mesh):
+async def test_a_model_outside_the_catalogue_or_a_body_that_names_none_is_refused(mesh):
     a, _, _ = mesh
     status, _, body = await a.ask("somebody-elses-model")
     assert status == 404 and body["error"]["type"] == "model_not_found"
+    async with ClientSession() as session:
+        url = f"http://127.0.0.1:{a.gateway.port}/v1/embeddings"
+        async with session.post(url, json=["tiny"]) as response:
+            assert response.status == 400 and "not a JSON object" in (await response.json())["error"]["message"]
 
 
 async def test_the_disk_budget_stays_the_same_while_a_model_fills_the_disk(mesh):
@@ -360,7 +524,15 @@ async def test_a_device_whose_state_is_malformed_or_of_another_protocol_is_not_b
     assert a.agent.peers[b.me.device].state
     whole = b.agent.state
     monkeypatch.setattr(agent, "MISSES", 1)
-    wrongs = [{"protocol": 0}, {"accelerator": "tpu"}, {"memory": "a lot"}, {"ready": [1]}, {"downloads": None}]
+    assert a.agent.peers[b.me.device].state["llama"] == "0 (stand-in)"
+    wrongs = [
+        {"protocol": 1},
+        {"accelerator": "tpu"},
+        {"memory": "a lot"},
+        {"ready": [1]},
+        {"downloads": None},
+        {"llama": None},
+    ]
     for wrong in wrongs:
         monkeypatch.setattr(b.agent, "state", lambda wrong=wrong: {**whole(), **wrong})
         await a.agent._mesh_round()  # neither the round nor the plan it makes stops this device
@@ -368,7 +540,7 @@ async def test_a_device_whose_state_is_malformed_or_of_another_protocol_is_not_b
     monkeypatch.setattr(b.agent, "state", lambda: {key: value for key, value in whole().items() if key != "disk"})
     await a.agent._mesh_round()
     assert a.agent.peers[b.me.device].state is None
-    assert "speaks protocol 0" in caplog.text and "its disk is None" in caplog.text
+    assert "speaks protocol 1" in caplog.text and "its disk is None" in caplog.text
     monkeypatch.setattr(b.agent, "state", lambda: {**whole(), "device": a.me.device})  # B speaks for A
     for _ in range(2):
         await a.agent._mesh_round()

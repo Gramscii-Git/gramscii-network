@@ -3,17 +3,19 @@
 import asyncio
 import datetime
 
+import psutil
+import pytest
 from conftest import STAND_IN
 
 from gramscii_network import catalogue
-from gramscii_network.backend import Busy, Files, Running, Servers
+from gramscii_network.backend import Busy, Files, Full, Running, Servers, probe
 from gramscii_network.catalogue import MIB
 
 
-def model(name: str) -> catalogue.Model:
+def model(name: str, flags: tuple[str, ...] = ()) -> catalogue.Model:
     moment = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     url = f"{catalogue.HUB}/example/{name}-GGUF/resolve/{'0' * 40}/{name}-Q4_K_M.gguf"
-    return catalogue.Model(name, url, "0" * 64, 100 * MIB, 2048, 0, (), moment)
+    return catalogue.Model(name, url, "0" * 64, 100 * MIB, 2048, 0, flags, moment)
 
 
 def servers(tmp_path, budget: int) -> Servers:
@@ -86,3 +88,39 @@ async def test_a_request_that_ends_after_its_llama_server_died_leaves_the_new_on
         assert pool.running["chat"].active == 1  # the new one still serves the second
     finally:
         await pool.close()
+
+
+async def test_a_llama_server_takes_as_many_requests_as_it_has_slots_and_more_only_from_those_that_may_wait(tmp_path):
+    chat = model("chat", ("-np", "2"))
+    pool = servers(tmp_path, chat.memory * 2)
+    try:
+        for _ in range(2):
+            await pool.acquire(chat, queue=False)
+        with pytest.raises(Full):
+            await pool.acquire(chat, queue=False)
+        await pool.acquire(chat)  # a request that may wait takes its place in llama-server's queue
+        assert pool.running["chat"].slots == 2 and pool.running["chat"].active == 3
+    finally:
+        await pool.close()
+
+
+async def test_llama_server_keeps_no_prompts_beside_its_slots_where_it_knows_how(tmp_path):
+    chat, embeddings = model("chat"), model("embeddings")
+    pool = servers(tmp_path, chat.memory + embeddings.memory)
+    try:
+        await pool.acquire(chat)
+        pool.options -= {"--cache-ram", "-cram"}  # an older llama-server, which keeps none
+        await pool.acquire(embeddings)
+        arguments = {name: psutil.Process(server.process.pid).cmdline() for name, server in pool.running.items()}
+        assert arguments["chat"][arguments["chat"].index("--cache-ram") + 1] == "0"
+        assert "--cache-ram" not in arguments["embeddings"]
+    finally:
+        await pool.close()
+
+
+def test_the_version_and_options_of_llama_server_are_read_and_a_program_that_is_not_one_is_refused(tmp_path):
+    pool = servers(tmp_path, 1024 * MIB)
+    assert pool.version == "0 (stand-in)" and {"--cache-ram", "-np", "--parallel"} <= pool.options
+    for program in ("/usr/bin/true", str(tmp_path / "missing")):
+        with pytest.raises(OSError):
+            probe(program)

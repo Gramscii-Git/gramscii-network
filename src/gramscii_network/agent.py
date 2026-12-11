@@ -110,6 +110,7 @@ class Agent:
             "name": self.machine.name,
             "kind": "computer",
             "version": __version__,
+            "llama": self.servers.version,
             "protocol": peers.PROTOCOL,
             "network": self.me.network_id,
             "catalogue": self.catalogue.digest,
@@ -227,11 +228,9 @@ class Agent:
             if device not in live and self.manifest.admits(device)
         }
 
-    def replan(self) -> None:
-        now = time.monotonic()
-        for peer in self.peers.values():
-            if peer.state:
-                self.last[peer.state["device"]] = (peer.state, now)
+    def planned(self) -> list[Device]:
+        """The devices the plan is made for: this one, and those with the same catalogue that answer or are away for a
+        while."""
         devices = [self.device()]
         for state in [*(peer.state for peer in self.peers.values() if peer.state), *self.away().values()]:
             if state["catalogue"] == self.catalogue.digest:
@@ -246,7 +245,14 @@ class Agent:
                         state["downloads"],
                     )
                 )
-        self._take(plan(devices, self.catalogue.models))
+        return devices
+
+    def replan(self) -> None:
+        now = time.monotonic()
+        for peer in self.peers.values():
+            if peer.state:
+                self.last[peer.state["device"]] = (peer.state, now)
+        self._take(plan(self.planned(), self.catalogue.models))
 
     def _take(self, new: Plan) -> None:
         if new.holds.get(self.me.device) != self.plan.holds.get(self.me.device):
@@ -415,7 +421,15 @@ async def run(root) -> None:
     settings = identity.settings(root)
     files = Files(root / "models")
     machine = hardware.detect()
-    servers = Servers(files, hardware.memory_budget(machine, settings.max_memory), settings.llama_server, root / "logs")
+    try:
+        servers = Servers(
+            files, hardware.memory_budget(machine, settings.max_memory), settings.llama_server, root / "logs"
+        )
+    except OSError as failure:
+        raise SystemExit(
+            f"llama-server does not run as {settings.llama_server!r} ({failure}): install llama.cpp, or name the"
+            " program as llama_server in settings.toml."
+        ) from None
     agent = Agent(me, settings, machine, files, servers)
     agent.session = ClientSession()
     try:

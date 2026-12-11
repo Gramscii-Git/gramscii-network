@@ -23,14 +23,27 @@ def gb(value: int) -> str:
     return f"{value / GB:.1f} GB"
 
 
-def running(root) -> dict | None:
-    """The running agent's view of the network, or None when the agent is not running on this device."""
-    port = identity.settings(root).gateway_port if (root / "settings.toml").exists() else 8471
+def gateway_port(root) -> int:
+    return identity.settings(root).gateway_port if (root / "settings.toml").exists() else 8471
+
+
+def gateway(root, path: str, sent=None):
+    """What the running agent's gateway answers at `path`, `sent` posted as JSON when given; None when the agent is
+    not running on this device."""
+    data = None if sent is None else json.dumps(sent).encode()
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{gateway_port(root)}{path}", data, {"Content-Type": "application/json"}
+    )
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/network", timeout=5) as response:
+        with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
     except (urllib.error.URLError, TimeoutError):
         return None
+
+
+def running(root) -> dict | None:
+    """The running agent's view of the network, or None when the agent is not running on this device."""
+    return gateway(root, "/network")
 
 
 def here(root) -> tuple[hardware.Hardware, Device, Files]:
@@ -286,7 +299,8 @@ def status(args) -> None:
     for device in network["devices"]:
         lending = "lends" if device["lending"] else "does not lend now"
         print(
-            f"  {device['name']} [{device['device']}], version {device['version']}: {device['accelerator']},"
+            f"  {device['name']} [{device['device']}], version {device['version']}, llama-server"
+            f" {device['llama']}: {device['accelerator']},"
             f" {gb(device['memory'])} for models, {lending}, ready: {', '.join(device['ready']) or 'nothing yet'}"
         )
     for device in network["phones"]:
@@ -300,3 +314,24 @@ def status(args) -> None:
         print(f"  {entry['name']} [{entry['device']}]: {', '.join(entry['models']) or 'nothing'}")
     if network["homeless"]:
         print("No device can take, for lack of room or with downloads off: " + ", ".join(network["homeless"]))
+    _requests(network["requests"])
+
+
+def _accounts(accounts: list[dict]) -> str:
+    return "; ".join(
+        f"{account['name']} {account['requests']} ({account['read']:,} tokens read, {account['written']:,} written)"
+        for account in accounts
+    )
+
+
+def _requests(counts: dict) -> None:
+    """What the gateway and the door of this device did since it started."""
+    print("Requests since this device started")
+    print(f"  of its apps and phones, answered by: {_accounts(counts['answered']) or 'none yet'}")
+    print(f"  answered for other devices: {_accounts(counts['lent']) or 'none yet'}")
+    print(
+        f"  answered by another copy, every slot of the first taken: {counts['elsewhere']}; waited in a full copy:"
+        f" {counts['queued']}; waited for busy devices: {counts['waited']}, the longest {counts['longest_wait']} s;"
+        f" refused after waiting: {counts['refused_busy']}; refused at once: {counts['refused']}; declined to other"
+        f" devices: {counts['declined']}"
+    )
