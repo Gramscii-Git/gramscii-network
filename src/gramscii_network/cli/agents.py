@@ -34,6 +34,9 @@ Claude Code, through llama-server's Anthropic Messages API:
   export ANTHROPIC_BASE_URL={base}
   export ANTHROPIC_AUTH_TOKEN=gramscii-network
   export ANTHROPIC_MODEL={name}
+  export ANTHROPIC_DEFAULT_FABLE_MODEL={name}
+  export ANTHROPIC_DEFAULT_OPUS_MODEL={name}
+  export ANTHROPIC_DEFAULT_SONNET_MODEL={name}
   export ANTHROPIC_DEFAULT_HAIKU_MODEL={name}
 
 Codex, in ~/.codex/config.toml:

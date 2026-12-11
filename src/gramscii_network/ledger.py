@@ -7,9 +7,13 @@ from collections import Counter
 from dataclasses import asdict, dataclass
 
 # The token counts an answer gives: Chat Completions and embeddings name them one way, Responses and Messages another.
-# A streamed chat answer gives them only when the app asks for them (stream_options.include_usage).
-_COUNTS = re.compile(rb'"(prompt_tokens|input_tokens|completion_tokens|output_tokens)"\s*:\s*(\d+)')
+# A streamed chat answer gives them only when the app asks for them (stream_options.include_usage); llama-server's
+# timings, in the last piece of every answer, give them always, the prompt in two parts: read anew and from its cache.
+_COUNTS = re.compile(
+    rb'"(prompt_tokens|input_tokens|completion_tokens|output_tokens|prompt_n|cache_n|predicted_n)"\s*:\s*(\d+)'
+)
 _READ = (b"prompt_tokens", b"input_tokens")
+_WRITTEN = (b"completion_tokens", b"output_tokens")
 
 # What the gateway and the door count besides the answers, in the order `status` shows them.
 EVENTS = (
@@ -23,21 +27,31 @@ EVENTS = (
 
 
 class Tokens:
-    """The token counts of one answer, read as it passes, streamed or whole: the last count of each kind it gives."""
+    """The token counts of one answer, read as it passes, streamed or whole: the last count of each kind it gives,
+    those of its usage when it gives them, else those of llama-server's timings."""
 
     def __init__(self) -> None:
-        self.read = 0
-        self.written = 0
+        self._counts: dict[bytes, int] = {}
         self._carry = b""  # the end of what passed, where a count cut between two pieces begins
 
     def feed(self, chunk: bytes) -> None:
         text = self._carry + chunk
         for name, value in _COUNTS.findall(text):
-            if name in _READ:
-                self.read = int(value)
-            else:
-                self.written = int(value)
+            self._counts[name] = int(value)
         self._carry = text[-64:]
+
+    def _usage(self, names: tuple[bytes, ...]) -> int | None:
+        return next((self._counts[name] for name in names if name in self._counts), None)
+
+    @property
+    def read(self) -> int:
+        usage = self._usage(_READ)
+        return usage if usage is not None else self._counts.get(b"prompt_n", 0) + self._counts.get(b"cache_n", 0)
+
+    @property
+    def written(self) -> int:
+        usage = self._usage(_WRITTEN)
+        return usage if usage is not None else self._counts.get(b"predicted_n", 0)
 
 
 @dataclass

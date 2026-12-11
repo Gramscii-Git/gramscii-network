@@ -58,6 +58,11 @@ WEIGHTS = {
 # The help of the stand-in: options with a short name, aligned as llama-server aligns them, a list of values on the
 # option's own line, an option it says was removed, and an option named only in a description.
 HELP = [
+    "-m,    --model FNAME   model path",
+    "-c,    --ctx-size N   size of the prompt context",
+    "-ngl,  --gpu-layers N   layers to store in VRAM",
+    "--host HOST   ip address to listen",
+    "--port PORT   port to listen",
     "-cram, --cache-ram N   maximum cache size in MiB",
     "-np,   --parallel N   server slots",
     "-fa,   --flash-attn [on|off|auto]   set Flash Attention use",

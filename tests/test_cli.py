@@ -56,6 +56,8 @@ def test_connect_gives_each_agent_its_settings_for_this_device_s_gateway(tmp_pat
     run(monkeypatch, "connect")
     printed = capsys.readouterr().out
     assert "export OPENAI_BASE_URL=http://127.0.0.1:8471/v1" in printed and "export ANTHROPIC_MODEL=chat" in printed
+    for alias in ("FABLE", "OPUS", "SONNET", "HAIKU"):  # the models Claude Code's agents ask for by these names
+        assert f"export ANTHROPIC_DEFAULT_{alias}_MODEL=chat" in printed
     assert 'base_url = "http://127.0.0.1:8471/v1"' in printed and 'wire_api = "responses"' in printed
     opencode = json.loads(textwrap.dedent(printed.split("opencode.json:\n")[1].split("\n\n")[0]))
     assert opencode["providers"]["gramscii-network"]["models"]["chat"]["limit"]["context"] == 32768

@@ -117,9 +117,10 @@ devices:
      in the queue of the first. The body of a request goes on as the app sent it.
    - **When it cannot answer**, because it has no memory free for the model now, or another device declines, the
      request goes to the next free device that holds the model. A device that does not answer at one of its
-     addresses within 10 seconds is asked at the next one. While the devices that hold the model are busy, the
-     gateway asks them again every second for up to 30 seconds, then answers 503 with `Retry-After: 30`; it does
-     not wait when no device holds the model or can load it.
+     addresses within 10 seconds is asked at the next one. While the devices that hold the model are busy, for
+     lack of memory or because their owner keeps them busy, the gateway asks them again after 1, 2, 4 and then every
+     8 seconds, each time sending the request whole, for up to 30 seconds, then answers 503 with `Retry-After: 30`;
+     it does not wait when no device holds the model, can load it or ever lends it.
 
 ## How the plan is made
 
@@ -300,7 +301,7 @@ Requirements:
 - [uv](https://docs.astral.sh/uv/);
 - llama.cpp's `llama-server` on the `PATH`: `brew install llama.cpp` on a Mac, or a
   [release](https://github.com/ggml-org/llama.cpp/releases) on Linux. `start` reads its version and options, and
-  stops when it cannot.
+  stops, saying why, when it cannot or when the help does not list the options it starts llama-server with.
 
 Install the package of the latest release, which carries the phone app already built:
 
@@ -352,7 +353,7 @@ server. Where devices cannot find each other's announcements, `invite` prints th
 | `phone` | Shows how to add a phone: the certificate page, the certificate's fingerprint and the app's address ([Phones](#phones)). |
 | `devices` | Lists the devices the manifest admits, which are online, and those revoked. |
 | `revoke <device> [--yes]` | Takes a device out of the network, by id or by name ([The manifest](#the-manifest)). |
-| `status` | Shows the devices, the plan and the models without room, and what this device's gateway and door did since it started: the requests of its apps and phones by the device that answered them, those it answered for other devices, with the tokens each answer says it read and wrote, and how many requests went to another copy, waited or were refused. When the device is not running, it shows what fits here alone. |
+| `status` | Shows the devices, the models each device's llama-server does not know the options of, the plan and the models without room, and what this device's gateway and door did since it started: the requests of its apps and phones by the device that answered them, those it answered for other devices, with the tokens each answer says it read and wrote, and how many requests went to another copy, waited or were refused. When the device is not running, it shows what fits here alone. |
 | `connect [--model name]` | Prints the settings that point apps and agents at this device's gateway: any app of the OpenAI format, Claude Code, Codex, OpenCode and Pi. |
 | `search <words> [--limit n]` | Lists open GGUF repositories on Hugging Face, most downloaded first. |
 | `add <repository> [--file f] [--name n] [--context tokens] [--arg a] [--plan]` | Adds a model to the network's catalogue, pinned to the repository's current revision and the file's sha256. With `--plan`, it only shows which devices would keep it and download it, and which would stop keeping another model. |
@@ -403,11 +404,13 @@ curl http://127.0.0.1:8471/v1/chat/completions \
   -d '{"model": "gemma-4-e2b", "messages": [{"role": "user", "content": "Hello"}]}' -i
 ```
 
-- **Settings for agents:** `gramscii-network connect` prints them for Claude Code, Codex, OpenCode and Pi.
+- **Settings for agents:** `gramscii-network connect` prints them for Claude Code, Codex, OpenCode and Pi. Claude
+  Code gets the model for each name its agents ask for (`fable`, `opus`, `sonnet`, `haiku`), since the gateway serves
+  a request by its model's name.
 - **Who answered:** the `X-Gramscii-Network-Device` header names the device that ran the model.
-- **Tokens:** `status` adds up the tokens each answer says it read and wrote. A streamed chat answer says them only
-  when the app asks with `"stream_options": {"include_usage": true}`, as Pi does; the gateway changes no request, so
-  the others are counted as requests only.
+- **Tokens:** `status` adds up the tokens each answer says it read and wrote: its `usage`, and otherwise the
+  `timings` llama-server ends every answer with, which a streamed chat answer gives even when the app does not ask
+  for its usage. The gateway changes no request.
 - **What is available:** `GET /v1/models` lists the models some device can serve now, with the devices that hold
   each.
 
@@ -545,11 +548,13 @@ files with real sha256 digests. They cover:
   `--cache-ram 0` given only to a llama-server that knows it;
 - speculative decoding from n-grams admitted in the catalogue and every other kind refused, and a model whose options
   a device's llama-server does not know neither placed on that device nor loaded there;
+- the gateway's wait: for devices whose owner keeps them busy and not for those that never lend, asking again less
+  and less often, and bounded even when a device says it is full to a request that may queue;
 - a conversation its app names, by `prompt_cache_key` or `X-Session-Affinity`, sent back to the device that answered
   it whatever its messages;
 - the requests and tokens counted by the device that answered and by the one that asked, the tokens read from whole
-  and streamed answers of each API, a count cut between two pieces included, and the requests that went to another
-  copy, waited or were refused;
+  and streamed answers of each API, from llama-server's timings when an answer gives no usage, a count cut between
+  two pieces included, and the requests that went to another copy, waited or were refused;
 - `add --plan` and `remove --plan`, which show the plan's change and change nothing, and the settings `connect`
   prints for each agent;
 - a request that ends after its llama-server died, which leaves the new one busy;

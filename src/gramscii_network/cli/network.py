@@ -302,12 +302,15 @@ def status(args) -> None:
         return
     kind = {"mesh": "without a server", "server": "this device is its server", "member": "with a server"}
     print(f"Network {network['network']!r}, {kind[network['role']]}")
+    models = catalogue.load(root).models
     for device in network["devices"]:
         lending = "lends" if device["lending"] else "does not lend now"
+        unknown = [model.name for model in models if not model.options <= set(device["options"])]
         print(
             f"  {device['name']} [{device['device']}], version {device['version']}, llama-server"
             f" {device['llama']}: {device['accelerator']},"
             f" {gb(device['memory'])} for models, {lending}, ready: {', '.join(device['ready']) or 'nothing yet'}"
+            + (f"; its llama-server does not know the options of: {', '.join(unknown)}" if unknown else "")
         )
     for device in network["phones"]:
         print(f"  {device['name']} [{device['device']}], phone: {phone_capacity(device)}")

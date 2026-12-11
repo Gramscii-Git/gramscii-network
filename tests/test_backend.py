@@ -123,6 +123,11 @@ def test_the_version_and_options_of_llama_server_are_read_and_a_program_that_is_
     assert pool.version == "0 (stand-in)"
     assert {"--cache-ram", "-cram", "-np", "--parallel", "--spec-type"} <= pool.options
     assert not {"--draft-max", "--spec-ngram-mod-n-max", "--spec-draft-n-max"} & pool.options  # removed, or only named
+    other = tmp_path / "other"  # a program whose help this program does not read as llama-server's
+    other.write_text("#!/bin/sh\necho 'version: 2 (other)'\necho '--help   print usage'\n")
+    other.chmod(0o755)
+    with pytest.raises(OSError, match="does not list --host, --port, -c, -m, -ngl"):
+        probe(str(other))
     for program in ("/usr/bin/true", str(tmp_path / "missing")):
         with pytest.raises(OSError):
             probe(program)

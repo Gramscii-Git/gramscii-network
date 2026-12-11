@@ -45,7 +45,8 @@ TAIL = "{tail:[a-z0-9_-]+(?:/[a-z0-9_-]+)*}"
 DECLINED = ("busy", "full", "failed", "model_not_found")  # the refusals of `lend`, given before any work on the request
 QUEUE = "X-Gramscii-Network-Queue"  # "no": the asking device takes a "full" refusal rather than a place in the queue
 WAIT = 30  # seconds a request waits for the busy devices that hold its model before the gateway refuses it
-PAUSE = 1  # seconds between two rounds of asking them
+PAUSE = 1  # seconds before asking them again, doubled after each round up to LONGEST_PAUSE: each round sends the body
+LONGEST_PAUSE = 8
 REMEMBERED = 4096  # the conversations whose last device the gateway remembers
 AFFINITY = "X-Session-Affinity"  # the header in which an app may name a conversation, as Pi does
 DEVICE = web.RequestKey("device", str)  # the admitted device a request through the peer door comes from
@@ -170,6 +171,17 @@ class Serving:
         holders += [(peer.seen.device, peer) for peer in self._lenders(model)]
         return sorted(holders, key=lambda holder: holder[0] != last)
 
+    def _resting(self, model: catalogue.Model, here: bool) -> bool:
+        """Whether a device that lends and holds the model ready does not lend it now, as its owner keeps it busy: it
+        may lend again within the wait. This device is one when it may not answer."""
+        agent = self.agent
+        if not here and agent.settings.lend != "never" and model.name in agent.ready():
+            return True
+        peers = agent.peers.values()
+        return any(
+            p.state and p.state["lends"] and not p.state["lending"] and model.name in p.state["ready"] for p in peers
+        )
+
     async def _ask(
         self,
         request: web.Request,
@@ -256,9 +268,10 @@ class Serving:
         deadline = started + WAIT
         waited = False
         out: set[str] = set()  # the devices that no longer hold the model, could not load it or could not be reached
+        pause = PAUSE
         while True:
             full: list[tuple[str, Peer | None]] = []  # the devices whose slots are all taken, asked again to queue it
-            busy = False
+            busy = self._resting(model, here)
             for queue, devices in ((False, self._holders(model, here, self.recent.get(conversation))), (True, full)):
                 for device, peer in devices:
                     if device in out:
@@ -267,9 +280,12 @@ class Serving:
                     try:
                         response = await self._ask(request, model, body, peer, queue, tokens)
                     except Declined as refusal:
-                        if refusal.kind == "full":
+                        if refusal.kind == "full" and not queue:
                             full.append((device, peer))
-                        elif refusal.kind == "busy":
+                        elif refusal.kind in (
+                            "busy",
+                            "full",
+                        ):  # full though it may queue: a device that should not say so
                             busy = True
                         else:
                             out.add(device)
@@ -288,7 +304,8 @@ class Serving:
             if not busy or left <= 0:
                 break
             waited = True
-            await asyncio.sleep(min(PAUSE, left))
+            await asyncio.sleep(min(pause, left))
+            pause = min(2 * pause, LONGEST_PAUSE)
         if busy:
             events["refused_busy"] += 1
             self.ledger.waited(time.monotonic() - started)

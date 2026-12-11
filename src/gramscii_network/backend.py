@@ -20,6 +20,7 @@ from .catalogue import Model
 IDLE = 300  # seconds a model stays loaded without requests
 START = 300  # seconds a model may take to load
 CONNECT = 10  # seconds to reach an address before trying the next one
+GIVEN = frozenset({"-m", "--host", "--port", "-c", "-ngl"})  # the options every llama-server is started with
 
 
 class Busy(Exception):
@@ -206,7 +207,10 @@ def probe(binary: str) -> tuple[str, frozenset[str]]:
     version = re.search(r"^version: (.+)$", said[0].stdout + said[0].stderr, re.MULTILINE)
     if version is None:
         raise OSError(f"{binary} --version names no version")
-    return version.group(1).strip(), _options(said[1].stdout + said[1].stderr)
+    options = _options(said[1].stdout + said[1].stderr)
+    if not GIVEN <= options:  # its help is not read as this program reads it, and no model's options would be known
+        raise OSError(f"{binary} --help does not list {', '.join(sorted(GIVEN - options))}, as this program reads it")
+    return version.group(1).strip(), options
 
 
 def required(binary: str) -> tuple[str, frozenset[str]]:

@@ -15,6 +15,21 @@ def read(*pieces: bytes) -> tuple[int, int]:
 @pytest.mark.parametrize(
     ("pieces", "counts"),
     [
+        # a streamed chat answer whose app did not ask for the counts: llama-server's timings give them
+        (
+            [
+                b'data: {"choices":[{"delta":{"content":"Ciao"}}]}\n\n',
+                b'data: {"choices":[],"timings":{"cache_n":236,"prompt_n":1,"prompt_ms":30.9,"predicted_n":35}}\n\n',
+            ],
+            (237, 35),
+        ),
+        # a whole answer with both: its usage is the count
+        (
+            [
+                b'{"usage":{"completion_tokens":48,"prompt_tokens":44},"timings":{"cache_n":40,"prompt_n":4,"predicted_n":47}}'
+            ],
+            (44, 48),
+        ),
         # a whole Chat Completions answer
         ([b'{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}'], (12, 5)),
         # a streamed one whose last piece gives the counts, cut inside a number and inside a name

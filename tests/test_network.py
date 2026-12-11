@@ -32,7 +32,7 @@ from gramscii_network import (
     reports,
     serving,
 )
-from gramscii_network.backend import Busy
+from gramscii_network.backend import Busy, Full
 from gramscii_network.discovery import Seen
 from gramscii_network.hardware import GIB
 from gramscii_network.placement import Plan
@@ -227,6 +227,57 @@ async def test_the_gateway_waits_a_while_for_a_busy_device_then_says_when_to_ask
     assert ledger.events["refused_busy"] == 1
 
 
+async def test_the_gateway_waits_for_a_device_whose_owner_keeps_it_busy_when_it_alone_holds_the_model(
+    mesh, monkeypatch
+):
+    a, b, tiny = mesh
+    await b.agent.keeper.download(tiny)
+    monkeypatch.setattr(b.agent, "lending", lambda: False)  # its owner is at work
+    await a.agent._mesh_round()
+    seen = a.agent.peers[b.me.device].state
+    assert seen["lending"] is False and seen["ready"] == ["tiny"]
+    monkeypatch.setattr(serving, "WAIT", 1)
+    async with ClientSession() as session:
+        url = f"http://127.0.0.1:{a.gateway.port}/v1/embeddings"
+        async with session.post(url, json={"model": "tiny", "input": "ciao"}) as response:
+            assert response.status == 503 and response.headers["Retry-After"] == "1"
+    monkeypatch.setattr(b.agent, "lending", lambda: True)
+    asyncio.get_running_loop().call_later(0.5, lambda: seen.update(lending=True))  # what its next state says
+    monkeypatch.setattr(serving, "WAIT", 5)
+    assert (await a.ask("tiny"))[:2] == (200, "Mac B")
+    assert a.agent.serving.ledger.events["waited"] == 1
+    await a.agent.keeper.download(tiny)
+    assert a.agent.serving._resting(tiny, here=False)  # a phone's request while this device, which lends, does not now
+    monkeypatch.setattr(a.agent, "settings", replace(a.agent.settings, lend="never"))
+    assert not a.agent.serving._resting(tiny, here=False)  # one that never lends is not waited for
+
+
+async def test_the_gateway_asks_a_busy_device_again_less_and_less_often(mesh, monkeypatch):
+    a, b, tiny = mesh
+    await b.agent.keeper.download(tiny)
+    await a.agent._mesh_round()
+    monkeypatch.setattr(b.agent, "lending", lambda: False)  # busy since its state was read: it declines each time
+    monkeypatch.setattr(serving, "PAUSE", 0.25)
+    monkeypatch.setattr(serving, "WAIT", 2)
+    assert (await a.ask("tiny"))[0] == 503
+    assert b.agent.serving.ledger.events["declined"] <= 5  # at 0, 0.25, 0.75 and 1.75 seconds, and at the end
+
+
+async def test_a_device_that_says_full_to_a_request_that_may_queue_is_waited_for_as_a_busy_one(mesh, monkeypatch):
+    a, b, tiny = mesh
+    await b.agent.keeper.download(tiny)
+    await a.agent._mesh_round()
+
+    async def always_full(model, queue=True):  # a device that should not say so
+        raise Full(model.name)
+
+    monkeypatch.setattr(b.servers, "acquire", always_full)
+    monkeypatch.setattr(serving, "WAIT", 2)
+    status, _, body = await asyncio.wait_for(a.ask("tiny"), 10)
+    assert status == 503 and "busy now" in body["error"]["message"]
+    assert b.agent.serving.ledger.events["declined"] <= 6  # twice a round, for three rounds
+
+
 async def test_the_gateway_does_not_wait_for_a_model_no_device_can_load(mesh):
     a, b, tiny = mesh
     for node in (a, b):
@@ -243,11 +294,14 @@ async def test_the_gateway_does_not_wait_for_a_model_no_device_can_load(mesh):
     assert a.agent.serving.ledger.events["refused"] == 1 and a.agent.serving.ledger.events["refused_busy"] == 0
 
 
-async def test_a_device_whose_llama_server_does_not_know_a_model_s_options_neither_takes_nor_serves_it(mesh, caplog):
+async def test_a_device_whose_llama_server_does_not_know_a_model_s_options_neither_takes_nor_serves_it(
+    mesh, caplog, monkeypatch, capsys
+):
     a, b, tiny = mesh
     fast = replace(tiny, flags=("--spec-type", "ngram-mod"), changed=catalogue.now())
     for node in (a, b):
         node.agent.catalogue = node.agent.catalogue.put(fast)
+        catalogue.save(node.me.root, node.agent.catalogue)
         await node.agent.keeper.download(fast)
     b.servers.options -= {"--spec-type"}  # an older llama-server
     await a.agent._mesh_round()
@@ -257,6 +311,16 @@ async def test_a_device_whose_llama_server_does_not_know_a_model_s_options_neith
     assert a.agent.plan.holds == b.agent.plan.holds == {a.me.device: ("tiny",), b.me.device: ()}
     assert (await b.ask("tiny"))[:2] == (200, "Mac A")  # its own apps are answered by the device that runs it
     assert b.servers.running == {} and "does not know" not in caplog.text  # nor did it try
+    monkeypatch.setenv("GRAMSCII_NETWORK_HOME", str(a.me.root))
+    monkeypatch.setattr(cli.network, "gateway_port", lambda root: a.gateway.port)
+    monkeypatch.setattr(sys, "argv", ["gramscii-network", "status"])
+    await asyncio.to_thread(cli.main)
+    lines: dict[str, str] = {}  # each device's first line, which describes it; the plan names it again after
+    for line in capsys.readouterr().out.splitlines():
+        if " [" in line:
+            lines.setdefault(line.split(" [")[0].strip(), line)
+    assert lines["Mac B"].endswith("; its llama-server does not know the options of: tiny")
+    assert "does not know" not in lines["Mac A"]
 
 
 async def test_a_device_that_declines_passes_the_request_to_the_next_one(tmp_path, fake_hub, monkeypatch):
