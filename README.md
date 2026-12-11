@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.7.3** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.7.4** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -310,7 +310,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.7.3/gramscii_network-0.7.3-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.7.4/gramscii_network-0.7.4-py3-none-any.whl
 gramscii-network --version
 ```
 
@@ -426,9 +426,11 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 - **Who answered:** the `X-Gramscii-Network-Device` header names the device that ran the model.
 - **Tokens:** `status` adds up the tokens each answer says it read and wrote: its `usage`, and otherwise the
   `timings` llama-server ends every answer with, which a streamed chat answer gives even when the app does not ask
-  for its usage. The gateway changes no request.
+  for its usage. A token count (`POST /v1/messages/count_tokens`) passes like any request, and its answer counts
+  as no tokens read. The gateway changes no request.
 - **What is available:** `GET /v1/models` lists the models some device can serve now, with the devices that hold
-  each.
+  each and, in `meta.n_ctx` as llama-server says it, the tokens of context one request gets: the whole context, or
+  an equal share of it when the entry's arguments name `-np` or `--parallel`.
 
 | Answer | Meaning |
 |---|---|

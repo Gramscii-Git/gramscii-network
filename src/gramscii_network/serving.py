@@ -50,6 +50,7 @@ LONGEST_PAUSE = 8
 REMEMBERED = 4096  # the conversations whose last device the gateway remembers
 AFFINITY = "X-Session-Affinity"  # the header in which an app may name a conversation, as Pi does
 DEVICE = web.RequestKey("device", str)  # the admitted device a request through the peer door comes from
+COUNTING = frozenset({"messages/count_tokens"})  # paths whose answers count a request's tokens: the model reads none
 
 
 class Declined(Exception):
@@ -115,8 +116,9 @@ class Serving:
         queue: bool = True,
         **options,
     ) -> web.StreamResponse:
-        """The answer from `url`, streamed as it comes, its token counts read into `tokens`. With `declinable`, a
-        refusal of `lend` raises Declined."""
+        """The answer from `url`, streamed as it comes, its token counts read into `tokens` unless it only counts
+        them. With `declinable`, a refusal of `lend` raises Declined."""
+        reads = request.match_info["tail"] not in COUNTING
         async with self.agent.session.post(
             url,
             data=body,
@@ -138,7 +140,8 @@ class Serving:
             )
             await response.prepare(request)
             async for chunk in upstream.content.iter_any():
-                tokens.feed(chunk)
+                if reads:
+                    tokens.feed(chunk)
                 await response.write(chunk)
             await response.write_eof()
             return response
@@ -353,7 +356,13 @@ class Serving:
             {
                 "object": "list",
                 "data": [
-                    {"id": model.name, "object": "model", "owned_by": "gramscii-network", "devices": where[model.name]}
+                    {
+                        "id": model.name,
+                        "object": "model",
+                        "owned_by": "gramscii-network",
+                        "devices": where[model.name],
+                        "meta": {"n_ctx": model.slot_context},  # as llama-server says it: the context of one request
+                    }
                     for model in agent.catalogue.models
                     if model.name in where
                 ],

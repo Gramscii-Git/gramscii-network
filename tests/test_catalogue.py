@@ -28,6 +28,15 @@ async def test_a_header_longer_than_the_first_bytes_read_is_read_whole(fake_hub,
     assert model.cache == 256
 
 
+def test_each_request_gets_the_whole_context_unless_the_arguments_name_the_slots():
+    def slot_context(flags):
+        return catalogue.imported([_entry(context=4096, flags=flags)]).models[0].slot_context
+
+    assert slot_context([]) == 4096  # llama-server's own slots share one cache: each has the whole context
+    assert slot_context(["--jinja", "-np", "2"]) == slot_context(["--parallel", "2", "--jinja"]) == 2048
+    assert slot_context(["-np", "-1"]) == 4096  # -1 lets llama-server choose, as when it is not named
+
+
 def test_two_models_whose_files_have_the_same_name_keep_apart(tmp_path):
     first = catalogue.imported([_entry(name="first", sha256="b" * 64)]).models[0]
     url = f"{catalogue.HUB}/someone/else-GGUF/resolve/{'c' * 40}/tiny-Q4_K_M.gguf"

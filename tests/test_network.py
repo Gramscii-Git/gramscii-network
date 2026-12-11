@@ -132,6 +132,24 @@ async def test_a_device_whose_slots_are_taken_passes_the_request_to_a_free_copy_
     assert lent.lent[a.me.device].requests == 1 and lent.events["declined"] == 1
 
 
+async def test_a_token_count_passes_through_the_network_and_counts_as_no_tokens_read(mesh):
+    a, b, tiny = mesh
+    await b.agent.keeper.download(tiny)
+    await a.agent._mesh_round()
+    async with ClientSession() as session:
+        async with session.get(f"http://127.0.0.1:{a.gateway.port}/v1/models") as response:
+            assert [(model["id"], model["meta"]) for model in (await response.json())["data"]] == [
+                ("tiny", {"n_ctx": tiny.slot_context})
+            ]
+        count = {"model": "tiny", "messages": [{"role": "user", "content": "ciao"}]}
+        async with session.post(f"http://127.0.0.1:{a.gateway.port}/v1/messages/count_tokens", json=count) as response:
+            assert (response.status, (await response.json())["path"]) == (200, "/v1/messages/count_tokens")
+        async with session.get(f"http://127.0.0.1:{a.gateway.port}/network") as response:
+            answered = (await response.json())["requests"]["answered"]
+    assert [(account["name"], account["requests"], account["read"]) for account in answered] == [("Mac B", 1, 0)]
+    assert b.agent.serving.ledger.lent[a.me.device].read == 0
+
+
 async def test_a_conversation_goes_back_to_the_device_that_answered_it_while_that_one_has_a_slot_free(
     trio, monkeypatch
 ):

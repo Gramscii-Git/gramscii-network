@@ -4,6 +4,7 @@ every device ends with the same catalogue; with a server, the server's copy is t
 
 import datetime
 import hashlib
+import itertools
 import json
 import re
 from dataclasses import asdict, dataclass, replace
@@ -40,6 +41,7 @@ SETTINGS = frozenset(
     }
 )
 VALUE = re.compile(r"[A-Za-z0-9._-]{1,32}")
+PARALLEL = frozenset({"-np", "--parallel"})  # the slots of llama-server, which share the context out when named
 # Speculative decoding: drafts taken from n-grams of the context itself, from layers of the model itself, or from a
 # draft model, whose file the entry pins beside the model's own and each device gives llama-server by its own path.
 # A kind is any name of llama.cpp's shape: a device takes the model only if its llama-server lists every kind it names.
@@ -161,6 +163,13 @@ class Model:
         """The llama-server options its arguments name, the kinds of speculative decoding among them, and the option
         that names its draft model: a device's llama-server must know them all to load it."""
         return _options(self.flags) | ({DRAFT} if self.draft else frozenset())
+
+    @property
+    def slot_context(self) -> int:
+        """Tokens of context each request gets: the whole context when llama-server chooses its slots itself, as they
+        then share one cache, and an equal share of it when the arguments name -np or --parallel."""
+        slots = next((value for flag, value in itertools.pairwise(self.flags) if flag in PARALLEL), "")
+        return self.context // int(slots) if slots.isdigit() and int(slots) > 0 else self.context
 
     @property
     def memory(self) -> int:
