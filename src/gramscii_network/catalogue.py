@@ -4,6 +4,7 @@ every device ends with the same catalogue; with a server, the server's copy is t
 
 import datetime
 import hashlib
+import itertools
 import json
 import re
 from dataclasses import asdict, dataclass, replace
@@ -30,8 +31,6 @@ SETTINGS = frozenset(
         "--cache-type-k",
         "-ctv",
         "--cache-type-v",
-        "-np",
-        "--parallel",
         "-b",
         "--batch-size",
         "-ub",
@@ -67,7 +66,11 @@ NUMBERS = frozenset(
     }
 )
 NUMBER = re.compile(r"[0-9]{1,9}")
-ARGUMENTS = SWITCHES | SETTINGS | NUMBERS | {SPECULATIVE, "--spec-draft-p-min"}  # the options an entry's arguments name
+# The requests a model answers at once: each has the whole context of the entry, so its memory grows with them.
+SLOTS = frozenset({"-np", "--parallel"})
+MOST_SLOTS = 64
+# The options an entry's arguments name.
+ARGUMENTS = SWITCHES | SETTINGS | NUMBERS | SLOTS | {SPECULATIVE, "--spec-draft-p-min"}
 ADMITTED = ARGUMENTS | {DRAFT}  # every option, besides the kinds of --spec-type, a model may need
 
 
@@ -101,8 +104,8 @@ class Weights:
         return self.url.rsplit("/", 1)[1]
 
     def memory(self, context: int) -> int:
-        """Memory the weights need while loaded with `context` tokens: the weights with a tenth more, the cache of the
-        whole context, which llama-server allocates when it starts, and llama.cpp's buffers."""
+        """Memory the weights need while loaded with `context` tokens in all: the weights with a tenth more, the cache
+        of the whole context, which llama-server allocates when it starts, and llama.cpp's buffers."""
         return self.bytes * 11 // 10 + context * self.cache + 512 * MIB
 
     def __post_init__(self) -> None:
@@ -125,7 +128,7 @@ class Model:
     url: str
     sha256: str
     bytes: int
-    context: int
+    context: int  # tokens of context of each request it answers at once
     cache: int  # bytes the cache of the context takes per token, from the file's header (gguf.py)
     flags: tuple[str, ...]
     changed: str  # when this entry was added or removed, UTC; earlier entries come first when memory is short
@@ -163,10 +166,29 @@ class Model:
         return _options(self.flags) | ({DRAFT} if self.draft else frozenset())
 
     @property
+    def slots(self) -> int:
+        """The requests the model answers at once: the value of -np or --parallel in its arguments, 1 without."""
+        return next((int(value) for flag, value in itertools.pairwise(self.flags) if flag in SLOTS), 1)
+
+    @property
+    def launch(self) -> tuple[str, ...]:
+        """Its arguments as llama-server is given them, the slots left out: every device passes them itself."""
+        kept, rest = [], list(self.flags)
+        while rest:
+            flag = rest.pop(0)
+            if flag in SLOTS:
+                rest.pop(0)
+            elif flag in SWITCHES:
+                kept.append(flag)
+            else:
+                kept += [flag, rest.pop(0)]
+        return tuple(kept)
+
+    @property
     def memory(self) -> int:
         """Memory the model needs while loaded: that of its weights and of its draft model's, each with the cache of
-        the whole context."""
-        return sum(weights.memory(self.context) for weights in self.files)
+        the whole context of every slot."""
+        return sum(weights.memory(self.context * self.slots) for weights in self.files)
 
     def __post_init__(self) -> None:
         if not NAME.fullmatch(self.name):
@@ -175,6 +197,8 @@ class Model:
             raise ValueError(f"{self.name}: {self.context} tokens of context are out of range")
         Weights(self.url, self.sha256, self.bytes, self.cache)  # its file, checked as every file is
         options = self.options  # which checks its arguments
+        if sum(flag in SLOTS for flag in self.flags) > 1:
+            raise ValueError(f"{self.name}: its arguments name its slots more than once")
         if self.draft and not any(option.startswith(f"{SPECULATIVE} {DRAFTING}") for option in options):
             raise ValueError(f"{self.name}: a draft model goes with a kind of {SPECULATIVE} named {DRAFTING}<name>")
         if self.moment > datetime.datetime.now(datetime.UTC) + SKEW:
@@ -203,6 +227,8 @@ def _options(flags: tuple[str, ...]) -> frozenset[str]:
 
 
 def _admitted(flag: str, value: str) -> bool:
+    if flag in SLOTS:
+        return NUMBER.fullmatch(value) is not None and 1 <= int(value) <= MOST_SLOTS
     if flag == SPECULATIVE:
         return all(len(kind) <= 32 and KIND.fullmatch(kind) for kind in value.split(","))
     return (NUMBER if flag in NUMBERS else VALUE).fullmatch(value) is not None

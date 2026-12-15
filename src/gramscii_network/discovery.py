@@ -9,24 +9,26 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import psutil
-from zeroconf import IPVersion, ServiceStateChange, Zeroconf
+from zeroconf import InterfaceChoice, IPVersion, ServiceStateChange, Zeroconf
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
 # A DNS-SD service name holds at most 15 characters.
 SERVICE = "_gramscii-net._tcp.local."
 
 
-def addresses() -> list[str]:
-    """This device's IPv4 addresses on its networks, without loopback and link-local ones: first the one it sends from
-    towards other networks, which the devices around it reach, then the others, such as a VPN's or a container
-    bridge's, which they may not."""
+def addresses(subnets: tuple = ()) -> list[str]:
+    """This device's IPv4 addresses on its networks, without loopback and link-local ones, and only those within
+    `subnets` when the settings name some: first the one it sends from towards other networks, which the devices
+    around it reach, then the others, such as a VPN's or a container bridge's, which they may not."""
     found = set()
     for entries in psutil.net_if_addrs().values():
         for entry in entries:
             if entry.family.name != "AF_INET":
                 continue
             address = ipaddress.ip_address(entry.address)
-            if not (address.is_loopback or address.is_link_local):
+            if address.is_loopback or address.is_link_local:
+                continue
+            if not subnets or any(address in subnet for subnet in subnets):
                 found.add(entry.address)
     first = _outward()
     return sorted(found, key=lambda address: (address != first, address))
@@ -70,7 +72,9 @@ class Announcer:
         properties: dict[str, str],
         network: str | None,
         changed: Callable[[str, Seen | None], None],
+        subnets: tuple = (),
     ):
+        self.subnets = subnets
         self.service = service
         self.device = device
         self.port = port
@@ -83,14 +87,20 @@ class Announcer:
         self.tasks: set[asyncio.Task] = set()
 
     async def start(self) -> None:
-        self.zeroconf = AsyncZeroconf(ip_version=IPVersion.V4Only)
+        """Announces the service on this device's addresses now, only on those within the subnets when the settings
+        name some."""
+        own = addresses(self.subnets)
+        if self.subnets and not own:  # on none of the networks the settings name now: neither seen nor seeing
+            return
+        interfaces = own if self.subnets else InterfaceChoice.All
+        self.zeroconf = AsyncZeroconf(interfaces=interfaces, ip_version=IPVersion.V4Only)
         self.info = AsyncServiceInfo(
             self.service,
             f"{self.device}.{self.service}",
             port=self.port,
             properties={"device": self.device, **self.properties},
             server=f"gramscii-{self.device}.local.",
-            parsed_addresses=addresses(),
+            parsed_addresses=own,
         )
         await self.zeroconf.async_register_service(self.info)
         self.browser = AsyncServiceBrowser(self.zeroconf.zeroconf, [self.service], handlers=[self._handle])

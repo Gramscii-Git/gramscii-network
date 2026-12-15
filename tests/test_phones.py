@@ -251,7 +251,7 @@ async def test_a_phone_stays_when_the_network_gets_a_new_key_though_it_cannot_an
     assert not (tmp_path / "p" / "network.key").exists()
     assert phone.device not in manifest.rekeyed(first, set())  # no package, so never the network's key
     async with ClientSession() as session:
-        assert await peers.rekey(first, session, {gone.device}, [], {}) == []
+        assert await peers.rekey(first, session, {gone.device}, [], {}) == ([], [])
     held = manifest.load(first.root)
     assert held.admits(phone.device) and not held.admits(gone.device) and not held.admits(away.device)
 
@@ -268,7 +268,7 @@ async def test_after_a_new_network_key_a_phone_signs_in_without_installing_anyth
 
 async def test_a_phone_reaches_the_phone_door_of_a_computer_with_a_vpn_and_a_public_address(home, monkeypatch):
     node, _ = home
-    monkeypatch.setattr(phones, "addresses", lambda: ["100.101.102.103", "192.168.1.5", "203.0.113.7"])
+    monkeypatch.setattr(phones, "addresses", lambda subnets=(): ["100.101.102.103", "192.168.1.5", "203.0.113.7"])
     await node.agent.phones.open("127.0.0.1", node.settings.phone_port, node.settings.certificate_port)
     status, answer = await Phone(node).call("GET", "/phone/challenge")
     assert status == 200 and answer["challenge"]
@@ -316,3 +316,39 @@ async def test_the_door_keeps_no_challenge_it_gives_and_takes_only_its_own_unexp
     monkeypatch.setattr(phones.time, "monotonic", lambda: late)
     signed = {"device": phone.device, "challenge": answer["challenge"], "signature": phone.sign(answer["challenge"])}
     assert (await phone.call("POST", "/phone/session", json=signed))[0] == 403
+
+
+async def test_a_body_of_another_shape_at_the_phone_door_is_refused_without_failing(home, caplog):
+    node, _ = home
+    phone = Phone(node)
+    async with ClientSession() as session:
+        for body in (b"ciao", b"[]"):
+            async with session.post(f"{phone.base}/phone/session", data=body, ssl=phone.trust) as response:
+                assert response.status == 400
+    assert "Traceback" not in caplog.text
+    await phone.pair()
+    await phone.sign_in()
+    status, _ = await phone.call("POST", "/phone/report", data=b'{"memory": NaN}')
+    assert status == 400  # a report the web app of every phone could not read
+
+
+async def test_a_phone_holds_one_session_however_often_it_signs_in(home):
+    node, _ = home
+    phone = Phone(node)
+    await phone.pair()
+    await phone.sign_in()
+    first = phone.token
+    await phone.sign_in()
+    assert len(node.agent.phones.sessions) == 1 and first not in node.agent.phones.sessions
+
+
+async def test_the_web_app_runs_only_its_own_scripts(home, tmp_path, monkeypatch):
+    node, _ = home
+    app = tmp_path / "web"
+    app.mkdir()
+    (app / "index.html").write_text("<!DOCTYPE html>")
+    monkeypatch.setattr(phones, "APP", app)
+    async with ClientSession() as session:
+        async with session.get(f"{Phone(node).base}/", ssl=Phone(node).trust) as response:
+            policy = response.headers["Content-Security-Policy"]
+    assert "script-src 'self' 'wasm-unsafe-eval'" in policy and "'unsafe-inline'" not in policy

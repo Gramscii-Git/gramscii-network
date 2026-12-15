@@ -6,7 +6,8 @@ import asyncio
 from .. import __version__
 from .agents import connect
 from .models import add, download, list_models, remove, search
-from .network import create, devices, invite, join, phone, revoke, start, status
+from .network import create, devices, invite, join, phone, revoke, server, start, status
+from .service import service
 
 
 def main() -> None:
@@ -21,13 +22,23 @@ def main() -> None:
     command = commands.add_parser("join", help="join a network that invited this device")
     command.add_argument("--address", help="the invitation's address, where devices cannot find each other")
     command.set_defaults(run=lambda a: asyncio.run(join(a.address)))
-    commands.add_parser("start", help="run this device in the network").set_defaults(run=start)
+    command = commands.add_parser("start", help="run this device in the network")
+    command.add_argument("--log", action="store_true", help="write the log to logs/agent.log, kept to a few files")
+    command.set_defaults(run=start)
+    command = commands.add_parser("service", help="run this device in the network at every login, as a service")
+    command.add_argument("action", choices=("install", "remove"))
+    command.set_defaults(run=service)
+    command = commands.add_parser("server", help="on a member: where the network's server is now")
+    command.add_argument("addresses", nargs="+", help="its addresses or host names, the first tried first")
+    command.add_argument("--port", type=int, help="its peer_port, when it changed")
+    command.set_defaults(run=server)
     commands.add_parser("phone", help="how to add a phone to the network").set_defaults(run=phone)
     commands.add_parser("devices", help="the devices the manifest admits, and those revoked").set_defaults(run=devices)
     command = commands.add_parser("revoke", help="take a device out of the network")
-    command.add_argument("device", help="its id, or its name when no other device has it")
+    command.add_argument("device", nargs="?", help="its id, or its name when no other device has it")
     command.add_argument("--yes", action="store_true", help="do not ask before going ahead")
-    command.set_defaults(run=lambda a: asyncio.run(revoke(a.device, a.yes)))
+    command.add_argument("--finish", action="store_true", help="end a revocation that was interrupted")
+    command.set_defaults(run=lambda a: asyncio.run(revoke(a.device, a.yes, a.finish)))
     commands.add_parser("status", help="what the network holds, or what fits here").set_defaults(run=status)
     command = commands.add_parser("connect", help="the settings that point apps and agents at this device's gateway")
     command.add_argument("--model", help="the model the settings name; the first the gateway serves by default")
@@ -40,7 +51,14 @@ def main() -> None:
     command.add_argument("repository", help="for example ggml-org/gemma-4-E2B-it-GGUF")
     command.add_argument("--file", help="the GGUF file, when the repository has several")
     command.add_argument("--name", help="the name apps ask for; the file's name by default")
-    command.add_argument("--context", type=int, default=8192, help="tokens of context (default 8192)")
+    command.add_argument(
+        "--context",
+        type=int,
+        help="tokens of context of each request (default 8192, or what the model was trained for when less)",
+    )
+    command.add_argument(
+        "--slots", type=int, help="requests it answers at once, each with the whole context (default 1)"
+    )
     command.add_argument(
         "--arg",
         action="append",

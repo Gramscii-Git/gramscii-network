@@ -121,3 +121,20 @@ def test_with_a_server_only_the_server_holds_the_network_key(tmp_path):
     assert member.server["device"] == server.device
     assert server.invites and not member.invites and not (tmp_path / "m" / "network.key").exists()
     assert manifest.load(tmp_path / "m").admits(member.device)
+
+
+async def test_a_reveal_that_cannot_be_read_closes_the_invitation_and_a_bad_commitment_leaves_it_open():
+    async def confirm(digits, request):
+        return True
+
+    invitation, server = await _invited(confirm)
+    base = f"http://127.0.0.1:{server.port}"
+    async with ClientSession() as session:
+        async with session.post(f"{base}/commit", data=b"[]") as response:
+            assert response.status == 400 and not invitation.done.done()
+        async with session.post(f"{base}/commit", json={"commitment": pairing._b64(bytes(32))}) as response:
+            assert response.status == 200
+        async with session.post(f"{base}/reveal", data=b"not json") as response:
+            assert response.status == 400
+    await server.close()
+    assert invitation.done.done() and invitation.done.result() is False

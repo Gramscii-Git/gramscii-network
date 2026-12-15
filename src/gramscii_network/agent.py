@@ -9,6 +9,8 @@ fetches each file from Hugging Face once. Requests still go straight from the de
 answers."""
 
 import asyncio
+import contextlib
+import errno
 import logging
 import signal
 import time
@@ -34,6 +36,11 @@ POLL = 5  # seconds between two rounds of reading the network
 MISSES = 3  # rounds without news after which a device counts as unreachable
 AWAY = 1800  # seconds a device that left keeps its place in the plan, so a short sleep moves no model file
 BUSY_LOAD = 70  # percent of the processor, or of the accelerator, the owner takes above which "when-free" stops lending
+FREE_LOAD = 50  # percent below which it lends again: between the two it keeps doing what it did
+# Rounds this device's share of the plan stays the same before it downloads or deletes for it, and rounds a model
+# being downloaded stays outside the share before its download stops: a plan made while the devices still disagree,
+# just after a change of the catalogue or a start, moves no file.
+STEADY = 3
 
 
 class Agent:
@@ -57,7 +64,10 @@ class Agent:
         self.last: dict[str, tuple[dict, float]] = {}  # device -> its last state and when it gave it
         self.load = 0.0  # processor percent the owner's programs take, this device's llama-servers left out
         self.gpu_load = 0.0  # accelerator percent, as last read while no request of the network ran here
+        self.free = True  # whether the owner leaves the device free, for "when-free"
         self.plan = Plan({}, ())
+        self.steady = 0  # rounds in a row this device's share of the plan stayed the same
+        self.addresses: list[str] = []  # this device's addresses when it last announced itself
         self.background: set[asyncio.Task] = set()
         self.client_ssl = me.context(server=False)
         self.session: ClientSession | None = None
@@ -73,9 +83,12 @@ class Agent:
     # What this device is and holds.
 
     def ready(self) -> list[str]:
-        """The models this device can serve now: their files are here and its llama-server knows their options."""
+        """The models this device can serve now: their files are here, its llama-server knows their options and they
+        fit the memory it gives models."""
         return [
-            model.name for model in self.catalogue.models if self.files.complete(model) and self.servers.runs(model)
+            model.name
+            for model in self.catalogue.models
+            if self.files.complete(model) and self.servers.runs(model) and model.memory <= self.servers.budget
         ]
 
     def options(self) -> frozenset[str]:
@@ -87,7 +100,7 @@ class Agent:
         "when-free" device takes none while its owner keeps the processor or the accelerator busy."""
         if self.settings.lend == "never":
             return False
-        return self.settings.lend == "always" or (self.load < BUSY_LOAD and self.gpu_load < BUSY_LOAD)
+        return self.settings.lend == "always" or self.free
 
     async def measure(self) -> None:
         """How busy the owner keeps this device: the processor without this device's llama-servers, the accelerator
@@ -98,13 +111,21 @@ class Agent:
         self.servers.owner_memory = owner_memory
         if busy is not None and self.servers.active == 0:
             self.gpu_load = busy
+        # It stops lending above BUSY_LOAD and lends again only below FREE_LOAD, so a load near either does not make
+        # it take and refuse requests by turns.
+        owner = max(self.load, self.gpu_load)
+        if self.free and owner >= BUSY_LOAD:
+            self.free = False
+        elif not self.free and owner < FREE_LOAD:
+            self.free = True
 
     def device(self) -> Device:
         return Device(
             self.me.device,
             self.machine.accelerator,
             hardware.memory_budget(self.machine, self.settings.max_memory),
-            hardware.disk_budget(hardware.disk_free(self.files.root), self.files.held(self.catalogue.models)),
+            # The files of removed models count as room: they go first when the disk is needed (keeping.make_room).
+            hardware.disk_budget(hardware.disk_free(self.files.root), self.files.held(self.catalogue.entries)),
             self.settings.lend != "never",
             frozenset(self.ready()),
             self.settings.download,
@@ -209,7 +230,9 @@ class Agent:
         the server to new addresses, and keeps the ones it has when an announcement names none."""
         if self.me.role == "member":
             if seen is not None and seen.addresses and device == self.me.server["device"]:
-                self.me.server["addresses"] = list(seen.addresses)
+                if list(seen.addresses) != self.me.server["addresses"]:
+                    identity.remember_server(self.me, list(seen.addresses))
+                    log.info("the server is now at %s", ", ".join(seen.addresses))
             return
         if self.me.role == "server":
             return
@@ -267,28 +290,36 @@ class Agent:
     def _take(self, new: Plan) -> None:
         if new.holds.get(self.me.device) != self.plan.holds.get(self.me.device):
             log.info("this device keeps: %s", ", ".join(new.holds.get(self.me.device, ())) or "nothing")
+            self.steady = 0
         self.plan = new
 
-    async def _mesh_round(self) -> None:
-        known = list(self.peers.values())
+    def share(self) -> tuple[str, ...]:
+        """The models the plan gives this device."""
+        return self.plan.holds.get(self.me.device, ())
+
+    async def _states(self, known: list[Peer]) -> list[dict | None]:
+        """What each of `known` says of itself now, believed only for itself; None for those that do not answer, or
+        whose state is not believed, each of which counts a miss."""
         answers = await asyncio.gather(*(self._call(peer.seen, "GET", "/state") for peer in known))
-        states = [
-            peers.believed(peer.seen.device, answer) if answer else None
-            for peer, answer in zip(known, answers, strict=True)
-        ]
-        for peer, state in zip(known, states, strict=True):
+        states = []
+        for peer, answer in zip(known, answers, strict=True):
+            state = peers.believed(peer.seen.device, answer) if answer else None
+            if state is not None and state["device"] != peer.seen.device:
+                self.spoke.warn(
+                    f"device {peer.seen.device} spoke for {state['device']}: not believed", peer.seen.device
+                )
+                state = None
             if state is None:
                 peer.misses += 1
                 if peer.misses >= MISSES:
                     peer.state = None
-                continue
-            if state["device"] != peer.seen.device:
-                self.spoke.warn(
-                    f"device {peer.seen.device} spoke for {state['device']}: not believed", peer.seen.device
-                )
-                peer.misses += 1
-                if peer.misses >= MISSES:
-                    peer.state = None
+            states.append(state)
+        return states
+
+    async def _mesh_round(self) -> None:
+        known = list(self.peers.values())
+        for peer, state in zip(known, await self._states(known), strict=True):
+            if state is None:
                 continue
             if state["manifest"] != self.manifest.digest:
                 entries = await self._call(peer.seen, "GET", "/manifest")
@@ -342,10 +373,12 @@ class Agent:
         report = {"state": self.state(), "port": self.settings.peer_port}
         view = await self._call(seen, "POST", "/register", json=report)
         if view is None:
-            for peer in self.peers.values():
-                peer.misses += 1
-                if peer.misses >= MISSES:
-                    peer.state = None
+            # While the server does not answer, the members still reach each other: each asks the others it knew how
+            # they are, and keeps the last plan the server made.
+            known = list(self.peers.values())
+            for peer, state in zip(known, await self._states(known), strict=True):
+                if state is not None and self._admitted(peer.seen.device):
+                    peer.state, peer.misses = state, 0
             return
         try:
             known = {}
@@ -370,10 +403,33 @@ class Agent:
         self.peers = {device: peer for device, peer in known.items() if self._admitted(device)}
         self._take(Plan(holds, homeless))
 
+    async def follow(self) -> None:
+        """When this device's addresses change, as a laptop moves to another network: it announces itself at the new
+        ones, and opens its doors there when they are bound to its addresses or serve phones."""
+        now = addresses(self.settings.subnets)
+        if now == self.addresses:
+            return
+        if self.addresses:
+            log.info("this device's addresses are now %s", ", ".join(now) or "none")
+        self.addresses = now
+        if self.settings.subnets:
+            await self.door.open(self.hosts(), self.settings.peer_port)
+        if self.me.invites and self.phones.runners:
+            await self.phones.open(self.hosts(), self.settings.phone_port, self.settings.certificate_port)
+        if self.announcer is not None:
+            await self.announce()
+
+    def hosts(self) -> tuple[str, ...]:
+        """Where the doors listen: every address, or this device's addresses within the subnets the settings name."""
+        if not self.settings.subnets:
+            return ("0.0.0.0",)
+        return tuple(addresses(self.settings.subnets)) or ("127.0.0.1",)
+
     async def watch(self) -> None:
         psutil.cpu_percent(interval=None)
         while True:
             await self.measure()
+            await self.follow()
             await self._refresh()
             if self.me.role == "member":
                 await self._member_round()
@@ -381,22 +437,47 @@ class Agent:
                 self._server_round()
             else:
                 await self._mesh_round()
+            self.steady += 1  # rounds since this device's share last changed: _take sets it back to 0
             self.keeper.prune()
             await asyncio.sleep(POLL)
 
     # Model files.
 
+    def wanted(self) -> catalogue.Model | None:
+        """The next model to download: the first of this device's share whose files are not all here, once the share
+        has stayed the same for STEADY rounds."""
+        if not self.settings.download or self.steady < STEADY:
+            return None
+        for name in self.share():
+            model = self.catalogue.get(name)
+            if model and not self.files.complete(model) and time.monotonic() >= self.keeper.waiting.get(name, 0):
+                return model
+        return None
+
     async def fetch(self) -> None:
-        """Downloads, one at a time, the models the plan gives this device."""
+        """Downloads, one at a time, the models the plan gives this device. A download whose model leaves the share
+        for STEADY rounds stops; what it wrote stays, for a download that goes on from there."""
         while True:
             await asyncio.sleep(POLL)
-            if not self.settings.download:
+            model = self.wanted()
+            if model is None:
                 continue
-            for name in self.plan.holds.get(self.me.device, ()):
-                model = self.catalogue.get(name)
-                if model and not self.files.complete(model) and time.monotonic() >= self.keeper.waiting.get(name, 0):
-                    await self.keeper.download(model)
-                    break
+            job = asyncio.get_running_loop().create_task(self.keeper.download(model))
+            try:
+                outside = 0
+                while not job.done():
+                    await asyncio.wait({job}, timeout=POLL)
+                    outside = 0 if model.name in self.share() else outside + 1
+                    if not job.done() and outside >= STEADY:
+                        log.info("%s is no longer this device's to keep: its download stops", model.name)
+                        job.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await job
+                        break
+                else:
+                    job.result()
+            finally:
+                job.cancel()
 
     # Opening and closing.
 
@@ -406,7 +487,13 @@ class Agent:
             await self.announcer.stop()
         network = self.me.network_id
         self.announcer = Announcer(
-            SERVICE, self.me.device, self.settings.peer_port, {"network": network}, network, self.seen
+            SERVICE,
+            self.me.device,
+            self.settings.peer_port,
+            {"network": network},
+            network,
+            self.seen,
+            self.settings.subnets,
         )
         await self.announcer.start()
 
@@ -426,22 +513,47 @@ async def _site(app: web.Application, host: str, port: int) -> web.AppRunner:
     return runner
 
 
+@contextlib.contextmanager
+def _port(name: str, port: int):
+    """Stops the command, saying which setting to change, when another program holds a port this device opens."""
+    try:
+        yield
+    except OSError as failure:
+        if failure.errno != errno.EADDRINUSE:
+            raise
+        raise SystemExit(
+            f"Port {port} is taken by another program, or by gramscii-network already running here: stop it, or"
+            f" choose another {name} in settings.toml."
+        ) from None
+
+
 async def run(root) -> None:
     me = identity.load(root)
     settings = identity.settings(root)
     files = Files(root / "models")
     machine = hardware.detect()
-    servers = Servers(files, hardware.memory_budget(machine, settings.max_memory), settings.llama_server, root / "logs")
+    servers = Servers(
+        files,
+        hardware.memory_budget(machine, settings.max_memory),
+        settings.llama_server,
+        root / "logs",
+        shared=machine.accelerator != "cuda",
+        idle=settings.idle,
+    )
     agent = Agent(me, settings, machine, files, servers)
     agent.session = ClientSession()
     try:
         agent.manifest = manifest.own(me)
     except ValueError as refusal:
         raise SystemExit(f"{str(refusal).capitalize()}.") from None
-    gateway = await _site(agent.serving.app(), "127.0.0.1", settings.gateway_port)
-    await agent.door.open("0.0.0.0", settings.peer_port)
+    agent.addresses = addresses(settings.subnets)
+    with _port("gateway_port", settings.gateway_port):
+        gateway = await _site(agent.serving.app(), "127.0.0.1", settings.gateway_port)
+    with _port("peer_port", settings.peer_port):
+        await agent.door.open(agent.hosts(), settings.peer_port)
     if me.invites:
-        await agent.phones.open("0.0.0.0", settings.phone_port, settings.certificate_port)
+        with _port("phone_port or certificate_port", settings.phone_port):
+            await agent.phones.open(agent.hosts(), settings.phone_port, settings.certificate_port)
         if not agent.phones.built():
             log.warning("the phone app is not built, so phones get an error: run web/build.sh, or install the package")
     await agent.announce()

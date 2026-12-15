@@ -3,6 +3,7 @@ checked before the plan or the gateway reads it, which devices answer now, and t
 devices that stay when one is revoked in a network without a server."""
 
 import asyncio
+import json
 import time
 from dataclasses import dataclass, field
 
@@ -15,7 +16,7 @@ from .reports import Once
 
 # The shape of what devices tell each other. A device of another protocol is neither believed nor counted on: the
 # older one is to be updated.
-PROTOCOL = 5
+PROTOCOL = 6
 FIELDS = {
     "device": str,
     "name": str,
@@ -113,21 +114,46 @@ async def answering(me: identity.Identity, session: ClientSession, seen: dict[st
     return [device for device, answer in zip(devices, answers, strict=True) if answer is not None]
 
 
+PENDING = "rekey.json"  # the new network key still to hand over, while a revocation without a server runs (mode 600)
+
+
+def interrupted(me: identity.Identity) -> bool:
+    """Whether a revocation without a server stopped on this device before it ended."""
+    return (me.root / PENDING).exists()
+
+
 async def rekey(
     me: identity.Identity, session: ClientSession, gone: set[str], answered: list[str], seen: dict[str, Seen]
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
     """Revokes the devices in `gone` in a network without a server, where each of them still holds the network's key:
     a new key for the computers that stay, handed over TLS to those that `answered`, and installed here. Every other
-    computer is revoked too. Phones hold no network key: they stay, with certificates under the new key. Returns the
-    devices that took the new key."""
+    computer is revoked too. Phones hold no network key: they stay, with certificates under the new key. What is to be
+    handed over is kept on the disk first, so a revocation that stops halfway can be finished (`hand_over`): the
+    devices that took the new key are not left apart. Returns the devices that took it and those that did not."""
     computers = {entry.device for entry in manifest.load(me.root).admitted if entry.kind == "computer"}
     stay = computers - gone - {me.device}
     packages = manifest.rekeyed(me, gone | (stay - set(answered)))
+    pending = {device: packages[device] for device in [*answered, me.device] if device in packages}
+    identity.store(me.root / PENDING, json.dumps(pending).encode(), secret=True)
+    return await hand_over(me, session, seen)
+
+
+async def hand_over(
+    me: identity.Identity, session: ClientSession, seen: dict[str, Seen]
+) -> tuple[list[str], list[str]]:
+    """Hands the new network key kept on the disk to each device still to take it that answers at `seen`, then
+    installs it here and forgets it. Returns the devices that took it and those that did not."""
+    path = me.root / PENDING
+    pending: dict[str, dict] = json.loads(path.read_text())
     client = me.context(server=False)
-    took = [
-        device
-        for device in answered
-        if device in packages and await call(session, client, seen[device], "POST", "/rekey", json=packages[device])
-    ]
-    manifest.install(me, packages[me.device])
-    return took
+    took, missed = [], []
+    for device in [device for device in pending if device != me.device]:
+        if device in seen and await call(session, client, seen[device], "POST", "/rekey", json=pending[device]):
+            took.append(device)
+            del pending[device]
+            identity.store(path, json.dumps(pending).encode(), secret=True)
+        else:
+            missed.append(device)
+    manifest.install(me, pending[me.device])
+    path.unlink()
+    return took, missed

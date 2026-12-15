@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import json
 import logging
+import logging.handlers
 import socket
 import urllib.error
 import urllib.request
@@ -143,6 +144,8 @@ async def join(address: str | None) -> None:
         raise SystemExit(f"This device already belongs to a network ({root}).")
     if address:
         host, _, port = address.rpartition(":")
+        if not host or not port.isdigit():
+            raise SystemExit(f"{address!r} is not an address with its port, such as 192.168.1.20:51234.")
     else:
         print("Looking for an invitation on this network...")
         found = await browse(pairing.SERVICE, 5)
@@ -154,7 +157,12 @@ async def join(address: str | None) -> None:
         for number, (_, info) in enumerate(found, 1):
             properties = {key.decode(): (value or b"").decode() for key, value in info.properties.items()}
             print(f"  {number}. {properties.get('network_name', '?')} on {properties.get('name', '?')}")
-        choice = int(await asyncio.to_thread(input, "Which one? ")) - 1 if len(found) > 1 else 0
+        choice = 0
+        if len(found) > 1:
+            answer = (await asyncio.to_thread(input, "Which one? ")).strip()
+            if not answer.isdigit() or not 1 <= int(answer) <= len(found):
+                raise SystemExit(f"Choose one of the numbers from 1 to {len(found)}: nothing was joined.")
+            choice = int(answer) - 1
         info = found[choice][1]
         host, port = info.parsed_addresses(IPVersion.V4Only)[0], info.port
     key, public = identity.device_key()
@@ -168,6 +176,22 @@ async def join(address: str | None) -> None:
     manifest.receive(root, bundle["manifest"])
     kind = "with a server" if me.role == "member" else "without a server"
     print(f"This device is now in {me.network!r}, {kind}. Start it with `gramscii-network start`.")
+
+
+def server(args) -> None:
+    """On a member: where the network's server is, for when its addresses changed where announcements do not reach.
+    A host name keeps working when the address behind it changes."""
+    root = identity.home()
+    me = identity.load(root)
+    if me.role != "member":
+        raise SystemExit("Only a member of a network with a server is told where the server is.")
+    if args.port is not None:
+        me.server["port"] = args.port
+    identity.remember_server(me, args.addresses)
+    print(
+        f"This device reaches the server at {', '.join(args.addresses)}, port {me.server['port']}:"
+        " restart it (`gramscii-network start`) if it is running."
+    )
 
 
 def phone(args) -> None:
@@ -207,7 +231,40 @@ def devices(args) -> None:
         print(f"  {entry.name} [{entry.device}], {entry.kind}, {when}{extra}")
 
 
-async def revoke(named: str, yes: bool) -> None:
+async def _around(me: identity.Identity, leaving: str | None = None) -> dict[str, Seen]:
+    """The devices of this network that announce themselves on the local network now, this one and `leaving` left
+    out."""
+    seen = {}
+    for _, info in await browse(SERVICE, 4):
+        properties = {key.decode(): (value or b"").decode() for key, value in info.properties.items()}
+        if properties.get("network") == me.network_id and properties.get("device") not in (me.device, leaving):
+            device = properties["device"]
+            seen[device] = Seen(device, tuple(info.parsed_addresses(IPVersion.V4Only)), info.port)
+    return seen
+
+
+async def finish_revocation() -> None:
+    """Ends a revocation without a server that stopped halfway: the new network key goes to the devices that were to
+    take it and have not yet, then this device installs it."""
+    root = identity.home()
+    me = identity.load(root)
+    if not peers.interrupted(me):
+        raise SystemExit("No revocation was interrupted on this device.")
+    print("Looking for the devices that were to take the network's new key...")
+    seen = await _around(me)
+    async with ClientSession() as session:
+        took, missed = await peers.hand_over(me, session, seen)
+    print(f"The revocation is finished: this device and {len(took)} other(s) hold the network's new key.")
+    if missed:
+        print("Did not take it, and must pair again: " + ", ".join(missed))
+
+
+async def revoke(named: str | None, yes: bool, finish: bool = False) -> None:
+    if finish:
+        await finish_revocation()
+        return
+    if named is None:
+        raise SystemExit("Name the device to revoke, by its id or its name.")
     root = identity.home()
     me = identity.load(root)
     if not me.invites:
@@ -225,13 +282,10 @@ async def revoke(named: str, yes: bool) -> None:
         manifest.revoke(me, target.device)
         print(f"{target.name} [{target.device}] is revoked: the server and its members refuse it from now on.")
         return
+    if peers.interrupted(me):
+        raise SystemExit("A revocation was interrupted: run `gramscii-network revoke --finish` to end it first.")
     print("Looking for the devices of the network...")
-    seen = {}
-    for _, info in await browse(SERVICE, 4):
-        properties = {key.decode(): (value or b"").decode() for key, value in info.properties.items()}
-        if properties.get("network") == me.network_id and properties.get("device") not in (me.device, target.device):
-            device = properties["device"]
-            seen[device] = Seen(device, tuple(info.parsed_addresses(IPVersion.V4Only)), info.port)
+    seen = await _around(me, target.device)
     async with ClientSession() as session:
         answered = await peers.answering(me, session, seen)
         admitted = manifest.load(root).admitted
@@ -255,7 +309,7 @@ async def revoke(named: str, yes: bool) -> None:
             answer = await asyncio.to_thread(input, "Go ahead? [y/N] ")
             if answer.strip().lower() not in ("y", "yes"):
                 raise SystemExit("Nothing was revoked.")
-        took = await peers.rekey(me, session, {target.device}, answered, seen)
+        took, _ = await peers.rekey(me, session, {target.device}, answered, seen)
     missed = [names[device] for device in answered if device not in took]
     print(f"{target.name} is revoked and the network has a new key, taken by this device and {len(took)} other(s).")
     if missed:
@@ -263,8 +317,15 @@ async def revoke(named: str, yes: bool) -> None:
 
 
 def start(args) -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
-    asyncio.run(agent.run(identity.home()))
+    root = identity.home()
+    if getattr(args, "log", False):  # as a service: a log of its own, kept to five files of 10 MB
+        (root / "logs").mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(root / "logs" / "agent.log", maxBytes=10 << 20, backupCount=4)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+        logging.basicConfig(level=logging.INFO, handlers=[handler])
+    else:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    asyncio.run(agent.run(root))
 
 
 def phone_capacity(report: dict) -> str:

@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.7.3** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.8.0** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -54,7 +54,7 @@ A network is created in one of two kinds, and keeps it.
 | Who plans | every device, each computing the same plan | the server |
 | How devices find each other | announcements on the local network (mDNS) | they register with the server every 5 seconds |
 | The catalogue | each device holds a copy; copies merge | the server's copy is the catalogue |
-| Model files come from | Hugging Face, to each device | the server, which fetches each file from Hugging Face once |
+| Model files come from | a device of the network that holds them, else Hugging Face | the server, which fetches each file from Hugging Face once |
 | Who can invite a device | any device of the network | only the server |
 | The manifest | each device holds a copy; copies merge | the server's copy is the manifest |
 | Who can revoke a device | any other device; the network then gets a new key | only the server |
@@ -64,6 +64,8 @@ A network is created in one of two kinds, and keeps it.
 **Without a server**, no device is in charge:
 
 ![A network without a server: every device talks to every other over TLS and downloads its model files from Hugging Face](docs/diagrams/mesh.svg)
+
+A file another device of the network already holds comes from that device, over TLS, rather than from Hugging Face.
 
 **With a server**, the server holds the list of devices, the plan and the files; requests still go straight between
 devices:
@@ -84,15 +86,22 @@ devices:
    | Processor only | memory minus the owner's reserve |
 
    The owner's reserve is 6 GB or a quarter of memory, whichever is larger. Disk for models is the disk free now,
-   plus what the model files already take, a download under way included, minus 10 GB that always stay free.
+   plus what the model files already take, a download under way and the files of removed models included, minus 10 GB
+   that always stay free.
    `max_memory_gb` lowers the memory further. On NVIDIA, the graphics card's memory the owner's programs take now is
    left to them.
-2. **Find** the other devices: by their announcements without a server, from the server with one.
+2. **Find** the other devices: by their announcements without a server, from the server with one. A device whose
+   addresses change, as a laptop that moves to another network, announces itself at the new ones. While the server
+   does not answer, its members ask each other how they are, and keep the last plan it made.
 3. **Plan** which models it keeps ([How the plan is made](#how-the-plan-is-made)).
-4. **Download** the models of its share that it does not hold yet, one at a time. Each file is pinned to a repository
-   revision and kept only if its sha256 matches the catalogue. A member downloads from the server at each of its
-   addresses in turn, until one answers within 10 seconds. An interrupted download goes on from where it stopped, and
-   one whose source sends more than the file's size stops. A day after a device first sees that a model was removed from
+4. **Download** the models of its share that it does not hold yet, one at a time, once its share has stayed the same
+   for 3 rounds: just after a change of the catalogue or a start, the devices may not agree on the plan yet, and no
+   file moves on a plan of the moment. A download whose model leaves the share for 3 rounds stops, and what it wrote
+   stays for later. Each file is pinned to a repository revision and kept only if its sha256 matches the catalogue.
+   Without a server, a device downloads first from the devices of the network that lend now and hold the file, then
+   from Hugging Face; one that sends a wrong file or refuses gives way to the next. A member downloads from the server
+   at each of its addresses in turn, until one answers within 10 seconds. An interrupted download goes on from where
+   it stopped, and one whose source sends more than the file's size stops. A day after a device first sees that a model was removed from
    the catalogue, by its own clock, which runs on while it sleeps or is off, it deletes the files it wrote for it,
    unless the model was added back; no other file of `models/` is touched. The file of a model the plan gives another
    device stays until the disk is needed for this device's share: then the files of removed models go first, then the
@@ -105,9 +114,14 @@ devices:
    - **Phones**, through the phone door of a computer that can invite. A phone's request is a request of the network:
      that computer answers it itself only while it lends, and otherwise passes it on like its own apps' requests.
    - **Models load on demand.** A model starts in llama-server on its first request and leaves memory after 5
-     minutes without one.
+     minutes without one (`idle_minutes`). A model that could not load is not started again for 60 seconds.
    - **When memory runs short**, the least recently used idle model makes room. A model still loading counts as in
-     use, and one start at a time takes memory, so two models asked at once never load beyond the budget.
+     use, a model being stopped counts until its process is gone, and one start at a time takes memory, so two models
+     asked at once never load beyond the budget. Where the models share the owner's memory (Apple Silicon and
+     processors), a model starts only when the memory free now holds it: a device whose owner's programs take the
+     memory waits as a busy one, rather than making them swap.
+   - **A model larger than the budget** is neither listed as ready nor loaded: its requests go to a device that can.
+   - **A Mac stays awake** while it answers a request, and may sleep again once none runs.
    - **Where a request goes.** To a device that holds the model and has a slot of its llama-server free, in this
      order: the device that answered the same conversation last, since its llama-server still holds that
      conversation's prompt; the asking device; the other free devices, those with an accelerator first. A
@@ -116,9 +130,10 @@ devices:
      whose slots are all taken passes the request to another copy; when no copy has a slot free, the request waits
      in the queue of the first. The body of a request goes on as the app sent it, and its answer names the model
      as the catalogue does, never by the path of its file on the device that answered.
-   - **When it cannot answer**, because it has no memory free for the model now, or another device declines, the
-     request goes to the next free device that holds the model. A device that does not answer at one of its
-     addresses within 10 seconds is asked at the next one. While the devices that hold the model are busy, for
+   - **When it cannot answer**, because it has no memory free for the model now, its llama-server stopped before
+     answering, or another device declines, the request goes to the next free device that holds the model. A device
+     that does not answer at one of its addresses within 3 seconds is asked at the next one, and one reached at none
+     is asked after every other device for 30 seconds. An answer cut off once it began reaches the app as it was. While the devices that hold the model are busy, for
      lack of memory or because their owner keeps them busy, the gateway asks them again after 1, 2, 4 and then every
      8 seconds, each time sending the request whole, for up to 30 seconds, then answers 503 with `Retry-After: 30`;
      it does not wait when no device holds the model, can load it or ever lends it.
@@ -141,9 +156,16 @@ gets the same plan, which is why a network without a server needs no one in char
 **A device that leaves keeps its place for 30 minutes,** a laptop gone to sleep for instance: nothing is asked of
 it meanwhile, and no other device downloads its models. Past that, its models find another home.
 
-A model needs, when loaded, its file size and a tenth more, plus the cache of its whole context, plus 0.5 GB of
-llama.cpp's buffers. llama-server allocates the cache for every token of `--context` when it starts, so the context
-weighs as much as the file: 65,536 tokens take Qwen3-Embedding-0.6B from 0.64 GB on disk to 8.15 GiB loaded. `add`
+**Each request has the whole context.** A model answers as many requests at once as its slots (`add --slots`, 1 by
+default), and each of them has the model's whole `--context`, in a cache of its own: llama-server starts with
+`-np <slots>`, `-c <context × slots>` and, where it knows it, `--no-kv-unified`. A llama-server started with one shared
+context for every slot refuses every request with "Context size has been exceeded" as soon as their prompts together
+pass it; measured on llama-server 1.0.0 (build 12359) with Qwen3.5-0.8B, two prompts of 1,224 tokens at once in two
+slots of 2,048 tokens are both answered.
+
+A model needs, when loaded, its file size and a tenth more, plus the cache of the whole context of every slot, plus
+0.5 GB of llama.cpp's buffers. llama-server allocates the cache for every token when it starts, so the context weighs
+as much as the file: 65,536 tokens take Qwen3-Embedding-0.6B from 0.64 GB on disk to 8.15 GiB loaded. `add`
 reads what each token takes from the file's header: a key and a value of 16 bits for every key-value head of every
 layer. The figure is an upper bound for models whose layers see only a window of the context. Measured with
 llama-server on Qwen3-Embedding-0.6B, the cache took 448 MiB at 4,096 tokens and 7,168 MiB at 65,536, as `add`
@@ -176,6 +198,8 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
 - **Private keys.** A device's own private key never leaves it.
 - **The network's key.** Without a server every device holds it, so any device can invite. With a server only the
   server holds it, so no member can pass for the server.
+- **Where the doors open.** The door and the phone door listen on every network the device is on, or only on its
+  addresses within `subnets` when the settings name some; announcements then go only there too.
 - **The gateway** listens on `127.0.0.1` only: other machines reach a device only through its TLS door. It answers
   no page of a browser but those this device serves itself: a page of a site, which the browser names in `Origin`,
   and a host name made to point at this device (DNS rebinding), which it names in `Host`, get 403.
@@ -190,6 +214,8 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
   counted, and the count is logged when the hour ends. Whoever varies what it sends fills neither the device's memory
   nor its log, cannot keep what follows out of it, and a device cannot spend another's share. A line is cut to 300
   characters and kept on one line.
+- **A request that cannot be handled**, a body of another shape sent to any door included, gets a refusal in JSON,
+  and reaches the log as the refusals do.
 - **Every device is declared.** A device's door answers only the computers the [manifest](#the-manifest) admits,
   each showing the very certificate it was given when it paired. A phone reaches only the phone door.
 - **A new network key needs the current one.** A device installs a new network key only if the holder of the
@@ -213,6 +239,8 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
   and the requests for them.
 - **The device that answers a request reads it.** Every device of the network must be trusted with the requests
   sent to the models it holds.
+- **The web app runs only its own files.** The phone door serves it with a Content-Security-Policy that admits its own
+  scripts and WebAssembly and no script inside a page or from elsewhere.
 - **A phone's key lives in its browser,** in the page's storage. Whoever can read that browser's data can act as the
   phone until it is revoked: see the network and ask its models, nothing more.
 - **A phone trusts the certificate it installs on the strength of its fingerprint.** The page hands it out over
@@ -256,7 +284,9 @@ The manifest is the list of the devices the network admits. Every device holds a
   - **without a server**, on any other device: since the revoked device holds the network's key too, the network
     gets a new key. `revoke` lists the devices that will receive it and those that will be revoked too because
     they do not answer, asks for confirmation, then hands the new key to each device over TLS. Each one reopens
-    its door with it, and the revoked device reaches nobody.
+    its door with it, and the revoked device reaches nobody. What it hands over is kept on its disk first: a
+    revocation that stops halfway, as when the computer loses power, ends with `revoke --finish`, so the devices that
+    took the new key are not left apart.
 
 ## Phones
 
@@ -285,7 +315,7 @@ compiled to WebAssembly. Nothing is installed from a store. In a network with a 
   phone loses its session at once. A challenge carries until when it may be answered, signed with a key only that
   computer holds, so the computer keeps none it gives: whoever asks for challenges, from however many addresses,
   fills no memory and takes no phone's place. It remembers only those a phone of the network signed, for their 60
-  seconds, so each opens one session.
+  seconds, so each opens one session. A phone holds one session: a new one ends the one before.
 - **What a phone does.** It sees the computers, what they hold and the phones online. It asks the network's models,
   and the answer appears as it is written; the computer it reaches answers it itself only while it lends. It reports
   what it could hold, measured in the browser: the storage the browser grants the page, the memory, the WebAssembly
@@ -310,7 +340,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.7.3/gramscii_network-0.7.3-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.8.0/gramscii_network-0.8.0-py3-none-any.whl
 gramscii-network --version
 ```
 
@@ -344,7 +374,15 @@ gramscii-network devices                            # the devices the manifest a
 
 **With a server**, the same steps, with `create office --server` on the server. Add models and invite devices from the
 server. Where devices cannot find each other's announcements, `invite` prints the address for
-`join --address <host:port>`.
+`join --address <host:port>`, and when the server's address changes, `gramscii-network server <address or host name>`
+on each member says where it is now. A member also keeps the address it last saw the server announce.
+
+**As a service**, so the device runs at every login and starts again after it stops:
+
+```bash
+gramscii-network service install                    # launchd on a Mac, systemd on Linux
+gramscii-network service remove
+```
 
 ## Commands
 
@@ -353,14 +391,17 @@ server. Where devices cannot find each other's announcements, `invite` prints th
 | `create [name] [--server]` | Creates a network on this device; with `--server`, this device is its server. |
 | `invite` | Opens an invitation for one new device, for 3 minutes. |
 | `join [--address host:port]` | Joins the network that invited this device. |
-| `start` | Runs this device in the network until stopped. |
+| `start [--log]` | Runs this device in the network until stopped; with `--log`, writes its log to `logs/agent.log`, kept to five files of 10 MB. |
+| `service install\|remove` | Runs `start --log` as a service of this user, at every login and again after it stops: a launchd agent on a Mac, a systemd user unit on Linux. |
+| `server <addresses> [--port p]` | On a member: where the server is now, by address or host name, when announcements do not reach it. |
 | `phone` | Shows how to add a phone: the certificate page, the certificate's fingerprint and the app's address ([Phones](#phones)). |
 | `devices` | Lists the devices the manifest admits, which are online, and those revoked. |
 | `revoke <device> [--yes]` | Takes a device out of the network, by id or by name ([The manifest](#the-manifest)). |
+| `revoke --finish` | Ends a revocation without a server that stopped halfway: the new network key goes to the devices still to take it, then this device installs it. |
 | `status` | Shows the devices, the models each device's llama-server does not know the options of, the plan and the models without room, and what this device's gateway and door did since it started: the requests of its apps and phones by the device that answered them, those it answered for other devices, with the tokens each answer says it read and wrote, and how many requests went to another copy, waited or were refused. When the device is not running, it shows what fits here alone. |
-| `connect [--model name]` | Prints the settings that point apps and agents at this device's gateway: any app of the OpenAI format, Claude Code, Codex, OpenCode and Pi. |
+| `connect [--model name]` | Prints the settings that point apps and agents at this device's gateway: any app of the OpenAI format, Claude Code, Codex, OpenCode and Pi; warns when the model's context is below the 32,768 tokens coding agents often send. |
 | `search <words> [--limit n]` | Lists open GGUF repositories on Hugging Face, most downloaded first. |
-| `add <repository> [--file f] [--name n] [--context tokens] [--arg a] [--draft repository] [--draft-file f] [--plan]` | Adds a model to the network's catalogue, pinned to the repository's current revision and the file's sha256, with its draft model's file pinned the same way. With `--plan`, it only shows which devices would keep it and download it, and which would stop keeping another model. |
+| `add <repository> [--file f] [--name n] [--context tokens] [--slots n] [--arg a] [--draft repository] [--draft-file f] [--plan]` | Adds a model to the network's catalogue, pinned to the repository's current revision and the file's sha256, with its draft model's file pinned the same way. With `--plan`, it only shows which devices would keep it and download it, and which would stop keeping another model. |
 | `remove <name> [--plan]` | Removes a model from the catalogue. Each device that holds its file deletes it a day after it sees the removal, unless the model was added back. With `--plan`, it only shows which devices would delete its file and how the plan would change. |
 | `models` | Lists the catalogue, what fits on this device, and which devices hold each model. |
 | `download [names]` | Downloads now, with progress: the named models, or this device's share of the plan. |
@@ -375,14 +416,18 @@ The catalogue starts **empty**: the network serves only the models its owners ad
 - **When a repository holds several GGUF files**, for example several quantizations, `add` lists them, and
   `--file` chooses one.
 - **`--name`** is the name apps ask for. By default it is the file's name.
-- **`--context`** sets the tokens of context: 8192 by default.
+- **`--context`** sets the tokens of context of each request: 8192 by default, or what the model was trained for when
+  that is less, as its file's header says. A context beyond what it was trained for is refused.
+- **`--slots`** sets the requests it answers at once, from 1 to 64, each with the whole context: the model's memory
+  grows with them. `--arg=-np` or `--arg=--parallel` say the same, once.
 - **`--arg`** passes a llama-server argument, once per argument. An embedding model needs `--arg=--embedding`.
   llama-server takes an option's value as the next argument, so `--arg=-fa=on` is kept as `-fa` and `on`.
   Because the catalogue travels between devices, only arguments that name no file are accepted:
   - on their own: `--embedding`, `--embeddings`, `--reranking`, `--rerank`, `--jinja`, `--no-webui`;
   - with a plain value (letters, digits, `.`, `_`, `-`): `--pooling`, `-fa`/`--flash-attn`,
-    `-ctk`/`--cache-type-k`, `-ctv`/`--cache-type-v`, `-np`/`--parallel`, `-b`/`--batch-size`,
-    `-ub`/`--ubatch-size`, `--reasoning-format`;
+    `-ctk`/`--cache-type-k`, `-ctv`/`--cache-type-v`, `-b`/`--batch-size`, `-ub`/`--ubatch-size`,
+    `--reasoning-format`;
+  - the slots: `-np`/`--parallel` with a number from 1 to 64;
   - speculative decoding: `--spec-type` with any kinds llama.cpp names, several joined by commas, each of
     lowercase letters and digits joined by single `-`. Some need no second model: the n-grams of the context itself
     (`ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, `ngram-cache`) or the layers that draft inside the
@@ -404,6 +449,7 @@ The catalogue starts **empty**: the network serves only the models its owners ad
 ```bash
 gramscii-network add Qwen/Qwen3-Embedding-0.6B-GGUF --file Qwen3-Embedding-0.6B-Q8_0.gguf \
     --name qwen3-embedding --arg=--embedding
+gramscii-network add <repository> --file <file> --name agents --context 65536 --slots 2
 gramscii-network add <repository> --file <file> --name coder --arg=--spec-type --arg=ngram-mod
 gramscii-network add <repository> --file <file> --name heads --arg=--spec-type --arg=draft-mtp
 gramscii-network add Qwen/Qwen3-1.7B-GGUF --file Qwen3-1.7B-Q8_0.gguf --name qwen3-1.7b \
@@ -436,6 +482,7 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 | 404 `model_not_found` | the catalogue has no such model |
 | 503 `unavailable` | no free device holds the model now, or none of those that hold it could load it |
 | 503 `unavailable`, with `Retry-After: 30` | the devices that hold the model stayed busy for 30 seconds |
+| 500 `internal_error` | the request could not be handled; the log says why |
 
 ## Settings
 
@@ -443,7 +490,7 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `lend` | `"when-free"` | `when-free` takes requests from the network while the owner's programs keep the processor and the accelerator below 70% busy, this device's own models left out; `always`; `never`, which only uses the network and is no model's only home |
+| `lend` | `"when-free"` | `when-free` stops taking requests from the network once the owner's programs keep the processor or the accelerator 70% busy, this device's own models left out, and takes them again only below 50%; `always`; `never`, which only uses the network and is no model's only home |
 | `download` | `true` | `false` keeps only the files already here: the plan gives this device no other model |
 | `max_memory_gb` | none | a ceiling on the memory for models |
 | `peer_port` | `8470` | the TLS door other devices reach |
@@ -451,6 +498,11 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 | `llama_server` | `"llama-server"` | the llama-server program |
 | `phone_port` | `8472` | the HTTPS door that serves phones the web app, on computers that can invite |
 | `certificate_port` | `8473` | the plain page that hands phones this computer's certificate for phones |
+| `idle_minutes` | `5` | how long a model stays loaded without requests |
+| `answer_seconds` | `600` | how long a request waits for the next piece of its answer before it is given up |
+| `subnets` | none | the networks the doors open and the device announces itself on, such as `["192.168.1.0/24"]` |
+
+A setting that cannot be read stops the command, naming it.
 
 ## What a device keeps on disk
 
@@ -466,9 +518,10 @@ curl http://127.0.0.1:8471/v1/chat/completions \
 | `browser.pem` | the phone door's certificate, signed with `phones.key` at each start for this computer's private addresses |
 | `removed.json` | when this device first saw each removed model removed, so the day before their files go runs on across restarts |
 | `invitation.json` | the port of the open invitation, while `invite` runs, for phones to pair through the phone door |
+| `rekey.json` | the new network key still to hand over, while a revocation without a server runs, so `revoke --finish` can end one that stopped (mode 600) |
 | `settings.toml` | the settings above |
 | `models/` | the model files, each named by its sha256, so two models share a file only when they are the same weights, with a `.sha256` mark once checked; the files of a model this device saw removed a day ago are deleted, and no other file here is touched |
-| `logs/` | one llama-server log per model |
+| `logs/` | one llama-server log per model, for its last start and the one before (`.log.1`); `agent.log` with `start --log` |
 
 ## Protocol
 
@@ -492,7 +545,7 @@ certificate they declared; any other device, phones included, gets 403 `not_admi
 | `GET /manifest` | devices without a server | its copy of the manifest, for merging |
 | `POST /rekey` | devices without a server | a new network key from the device that revoked another: installed if the current network key endorsed it, its certificate is for this device's own key and the new manifest admits this device |
 | `POST /register` | the server | takes a member's state, checked as any state; answers with the devices, the plan, the catalogue and the manifest |
-| `GET /files/<sha256>` | the server | a model file; 503 while the server is still fetching it |
+| `GET /files/<sha256>` | every device | a model file: the server fetches one it lacks for its members and answers 503 meanwhile; another device gives only the files it holds, while it lends |
 
 **Phone door**, HTTPS on port 8472, on computers that can invite, with a certificate signed by `phones.key`.
 Every `/phone/` request but `/phone/challenge` and `/phone/session` carries `Authorization: Bearer <token>`; without a
@@ -595,19 +648,37 @@ files with real sha256 digests. They cover:
 - a view of the server of another shape, left aside by its member;
 - refusals logged once an hour and a bounded number of times for each device, the rest counted, lines cut;
 - a device whose work fails stops and says why;
-- the plan.
+- the plan;
+- slots: each started with the whole context of its entry in a cache of its own, the model's memory counting every
+  one, and the slots of an entry a number from 1 to 64 given once;
+- a model larger than the memory a device gives models neither ready there nor waited for, a model that could not load
+  not started again for a while, the memory the owner's programs take now left to them, idle models making room, and
+  a llama-server being stopped still counting its memory;
+- a download only once the device's share stayed the same, and stopped when its model leaves the share;
+- a request whose llama-server dies before answering passed to another copy, and a failure of the gateway answered in
+  JSON;
+- a lender that could not be reached asked after the others for a while;
+- a model file downloaded from a device of the network that holds it before the hub, and a device that sends a wrong
+  file giving way to the hub;
+- lending stopped above 70% and taken up again only below 50%, and the files of removed models counted as room;
+- a revocation without a server that stopped halfway, finished;
+- members that still reach each other while the server does not answer, and a member keeping the server's new address;
+- bodies of another shape at the phone door and at an invitation refused without failing, a report the web app could
+  not read refused, one session for each phone, and the web app's Content-Security-Policy;
+- settings that cannot be read, `server`, `service install` and `remove`, `add --slots` and a context beyond what the
+  model was trained for, and `connect` warning of a context too small for coding agents.
 
 The code, one file for each job, under `src/gramscii_network/`:
 
 | File | Job |
 |---|---|
-| `cli/` | the commands: `network.py` for the network and its devices, `models.py` for the models, `agents.py` for the settings `connect` prints |
+| `cli/` | the commands: `network.py` for the network and its devices, `models.py` for the models, `agents.py` for the settings `connect` prints, `service.py` for running as a service |
 | `agent.py` | the program every device runs: its state, the rounds that read the network, when it downloads |
 | `keeping.py` | the model files a device keeps: downloads, the server's copies for members, what it deletes and when |
 | `door.py` | the peer door, and which devices it answers |
 | `serving.py` | the gateway and lending: which device answers a request for a model |
 | `ledger.py` | the counts of what the gateway and the door did since the device started: requests, tokens, waits |
-| `reports.py` | log lines for refusals that may repeat: each once an hour, a bounded number of each kind for each device, the rest counted |
+| `reports.py` | log lines for refusals that may repeat: each once an hour, a bounded number of each kind for each device, the rest counted; and the refusal in JSON of a request that could not be handled |
 | `peers.py` | requests to other devices, the checks on the state each gives, and the new key when a device is revoked without a server |
 | `manifest.py` | the manifest: entries, signatures, merging, revocation, a new key |
 | `identity.py` | the network's key, this device's certificate and settings |

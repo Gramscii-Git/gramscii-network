@@ -175,10 +175,25 @@ def test_a_draft_model_is_a_second_file_of_the_entry_named_with_its_kind():
 
 async def test_a_draft_model_is_pinned_as_the_model_is(fake_hub):
     async with ClientSession() as session:
-        draft = await hub.weights(session, "example/tiny-GGUF", "small-Q8_0.gguf", "--draft-file")
+        draft, _ = await hub.weights(session, "example/tiny-GGUF", "small-Q8_0.gguf", "--draft-file")
         flags = ("--spec-type", "draft-simple")
         model = await hub.resolve(session, "example/tiny-GGUF", "tiny-Q4_K_M.gguf", "drafted", 2048, flags, draft)
         with pytest.raises(SystemExit, match="choose one with --draft-file"):
             await hub.weights(session, "example/tiny-GGUF", None, "--draft-file")
     assert model.draft.url.endswith(f"/resolve/{REVISION}/small-Q8_0.gguf")
     assert model.draft.bytes == len(WEIGHTS["small-Q8_0.gguf"]) and fake_hub == []
+
+
+def test_the_slots_of_an_entry_are_a_number_from_1_to_64_given_once():
+    moment = catalogue.now()
+    url = f"{catalogue.HUB}/example/chat-GGUF/resolve/{'0' * 40}/chat-Q4_K_M.gguf"
+
+    def entry(*flags: str) -> catalogue.Model:
+        return catalogue.Model("chat", url, "0" * 64, 1 << 30, 4096, 1024, flags, moment)
+
+    four = entry("--parallel", "4", "-fa", "on")
+    assert four.slots == 4 and four.launch == ("-fa", "on")
+    assert four.memory == entry().memory + 3 * 4096 * 1024  # each slot holds the cache of the whole context
+    for wrong in (("-np", "0"), ("-np", "65"), ("-np", "-1"), ("-np", "auto"), ("-np", "2", "--parallel", "2")):
+        with pytest.raises(ValueError):
+            entry(*wrong)

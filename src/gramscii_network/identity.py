@@ -32,6 +32,12 @@ llama_server = "llama-server"
 # phone_port serves the web app to phones over HTTPS, certificate_port the certificate for phones they install first.
 phone_port = 8472
 certificate_port = 8473
+# idle_minutes: how long a model stays loaded without requests.
+idle_minutes = 5
+# answer_seconds: how long a request waits for the next piece of its answer before it is given up.
+answer_seconds = 600
+# subnets: the networks this device opens its doors and announces itself on, such as ["192.168.1.0/24"];
+# leave it out to use every network it is on.
 """
 BROWSER_DAYS = 365  # how long the phone door's certificate lasts: phones accept at most 398 days
 # Where the certificate phones install may vouch for a server: private and loopback addresses only, never the internet.
@@ -72,23 +78,54 @@ class Settings:
     llama_server: str
     phone_port: int
     certificate_port: int
+    idle: int = 300  # seconds a model stays loaded without requests
+    answer: int = 600  # seconds a request waits for the next piece of its answer
+    subnets: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()  # where the doors open; () for everywhere
 
 
 def settings(root: Path) -> Settings:
-    data = tomllib.loads((root / "settings.toml").read_text())
-    if data["lend"] not in ("when-free", "always", "never"):
-        raise SystemExit(f"settings.toml: lend must be when-free, always or never, not {data['lend']!r}")
+    """The settings in settings.toml; stops the command, saying which one is wrong, when one cannot be read."""
+    path = root / "settings.toml"
+    try:
+        data = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as wrong:
+        raise SystemExit(f"{path} is not TOML: {wrong}") from None
+    lend = data.get("lend", "when-free")
+    if lend not in ("when-free", "always", "never"):
+        raise SystemExit(f"{path}: lend must be when-free, always or never, not {lend!r}")
+
+    def number(key: str, default, least: float = 1, most: float = 65535):
+        value = data.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int | float) or not least <= value <= most:
+            raise SystemExit(f"{path}: {key} must be a number from {least:g} to {most:g}, not {value!r}")
+        return value
+
+    llama_server = data.get("llama_server", "llama-server")
+    if not isinstance(llama_server, str) or not llama_server:
+        raise SystemExit(f"{path}: llama_server must name a program, not {llama_server!r}")
+    try:
+        subnets = tuple(ipaddress.ip_network(subnet, strict=False) for subnet in data.get("subnets", []))
+    except (TypeError, ValueError) as wrong:
+        raise SystemExit(f'{path}: subnets must be a list of networks such as "192.168.1.0/24": {wrong}') from None
     max_gb = data.get("max_memory_gb")
     return Settings(
-        data["lend"],
-        bool(data["download"]),
-        None if max_gb is None else int(max_gb * (1 << 30)),
-        int(data["peer_port"]),
-        int(data["gateway_port"]),
-        data["llama_server"],
-        int(data.get("phone_port", 8472)),  # settings written before phones joined lack the two
-        int(data.get("certificate_port", 8473)),
+        lend,
+        bool(data.get("download", True)),
+        None if max_gb is None else int(number("max_memory_gb", None, 0.1, 1 << 20) * (1 << 30)),
+        int(number("peer_port", 8470)),
+        int(number("gateway_port", 8471)),
+        llama_server,
+        int(number("phone_port", 8472)),  # settings written before phones joined lack the two
+        int(number("certificate_port", 8473)),
+        int(number("idle_minutes", 5, 0.5, 24 * 60) * 60),
+        int(number("answer_seconds", 600, 10, 24 * 3600)),
+        subnets,
     )
+
+
+def within(address: str, subnets: tuple) -> bool:
+    """Whether the settings let this device use `address`: every address when they name no subnet."""
+    return not subnets or any(ipaddress.ip_address(address) in subnet for subnet in subnets)
 
 
 @dataclass(frozen=True)
@@ -156,10 +193,13 @@ def device_of(certificate: dict) -> str | None:
 
 
 def store(path: Path, data: bytes, secret: bool) -> None:
-    """Writes a file whole or not at all, readable only by this user when it is secret."""
+    """Writes a file whole or not at all, readable only by this user when it is secret, from its first byte."""
     partial = path.with_name(path.name + ".part")
-    partial.write_bytes(data)
-    partial.chmod(0o600 if secret else 0o644)
+    partial.unlink(missing_ok=True)
+    handle = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if secret else 0o644)
+    with os.fdopen(handle, "wb") as out:
+        out.write(data)
+    partial.chmod(0o600 if secret else 0o644)  # whatever the umask took away from a file that is not secret
     partial.replace(path)
 
 
@@ -332,6 +372,14 @@ def join(root: Path, bundle: dict, key: ec.EllipticCurvePrivateKey) -> Identity:
     store(root / "device.pem", bundle["device_certificate"].encode(), secret=False)
     store(root / "device.key", key_pem(key), secret=True)
     return _save(root, bundle["network"], bundle["device"], "member" if bundle["server"] else "mesh", bundle["server"])
+
+
+def remember_server(me: Identity, addresses: list[str]) -> None:
+    """A member keeps where its server is now, so it finds it after a restart: the addresses the server was last
+    seen at, or those its owner gave with `gramscii-network server`."""
+    me.server["addresses"] = list(addresses)
+    record = {"network": me.network, "device": me.device, "role": me.role, "server": me.server}
+    store(me.root / "identity.json", json.dumps(record).encode(), secret=False)
 
 
 def load(root: Path) -> Identity:

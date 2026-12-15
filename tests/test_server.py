@@ -63,7 +63,7 @@ async def test_a_member_downloads_from_the_server_which_fetches_each_file_from_t
 async def test_a_member_downloads_a_draft_model_from_the_server_as_it_downloads_a_model(office, fake_hub):
     server, (a, b), tiny = office
     async with ClientSession() as session:
-        draft = await hub.weights(session, "example/tiny-GGUF", "small-Q8_0.gguf")
+        draft, _ = await hub.weights(session, "example/tiny-GGUF", "small-Q8_0.gguf")
     drafted = replace(tiny, flags=("--spec-type", "draft-simple"), changed=catalogue.now(), draft=draft)
     server.agent.catalogue = server.agent.catalogue.put(drafted)
     await _round(server, [a, b])
@@ -241,3 +241,20 @@ async def test_the_server_waits_before_fetching_again_a_file_it_could_not_fetch(
     server.agent.keeper.waiting["tiny"] = time.monotonic() + 600  # its last fetch failed
     await a.agent.keeper.download(tiny)
     assert not server.agent.background and fake_hub == []
+
+
+async def test_members_still_reach_each_other_while_the_server_does_not_answer(office):
+    server, (a, b), tiny = office
+    await _round(server, (a, b))
+    assert a.agent.peers[b.me.device].state is not None
+    await server.agent.door.close()  # the server goes away
+    for _ in range(4):
+        await a.agent._member_round()
+    assert a.agent.peers[b.me.device].state is not None and a.agent.peers[b.me.device].misses == 0
+
+
+async def test_a_member_keeps_the_server_s_new_address_for_its_next_start(office):
+    _, (a, _), _ = office
+    server_device = a.me.server["device"]
+    a.agent.seen(server_device, Seen(server_device, ("10.0.0.7",), 8470))
+    assert identity.load(a.me.root).server["addresses"] == ["10.0.0.7"]

@@ -31,6 +31,10 @@ async def add(args) -> None:
     root = identity.home()
     _editable(root)
     arguments = tuple(part for argument in args.arg for part in argument.split("=", 1))  # llama-server takes no =
+    if args.slots is not None:
+        if any(flag in catalogue.SLOTS for flag in arguments):
+            raise SystemExit("Give the slots once: with --slots, or with --arg=-np, not both.")
+        arguments += ("-np", str(args.slots))
     kinds = [
         kind
         for flag, value in itertools.pairwise(arguments)
@@ -40,7 +44,7 @@ async def add(args) -> None:
     if args.draft and not any(kind.startswith(catalogue.DRAFTING) for kind in kinds):
         arguments += (catalogue.SPECULATIVE, "draft-simple")  # a draft model that drafts on its own
     async with ClientSession() as session:
-        draft = await hub.weights(session, args.draft, args.draft_file, "--draft-file") if args.draft else None
+        draft = (await hub.weights(session, args.draft, args.draft_file, "--draft-file"))[0] if args.draft else None
         model = await hub.resolve(session, args.repository, args.file, args.name, args.context, arguments, draft)
     current = catalogue.load(root)
     if current.get(model.name):
@@ -53,9 +57,15 @@ async def add(args) -> None:
     print(
         f"Added {model.name}: {model.file}"
         + (f" with the draft model {model.draft.file}" if model.draft else "")
-        + f", {gb(model.size)}, about {gb(model.memory)} of memory when loaded,"
+        + f", {gb(model.size)}, {_requests(model)}, about {gb(model.memory)} of memory when loaded,"
         f" pinned to {model.url.split('/resolve/')[1].split('/')[0][:12]} and sha256 {model.sha256[:12]}."
     )
+
+
+def _requests(model: catalogue.Model) -> str:
+    """How many requests a model answers at once, and the context of each."""
+    each = f"{model.context:,} tokens of context"
+    return each + " for one request at a time" if model.slots == 1 else f"{model.slots} requests at once, {each} each"
 
 
 def remove(args) -> None:
@@ -136,7 +146,10 @@ def list_models(args) -> None:
         where = f", held by {', '.join(holders[model.name])}" if model.name in holders else ""
         downloaded = ", downloaded here" if files.complete(model) else ""
         draft = f" with the draft model {model.draft.file}" if model.draft else ""
-        print(f"  {model.name}{draft}: {gb(model.size)} of files, {gb(model.memory)} loaded, {fits}{downloaded}{where}")
+        print(
+            f"  {model.name}{draft}: {gb(model.size)} of files, {_requests(model)}, {gb(model.memory)} loaded,"
+            f" {fits}{downloaded}{where}"
+        )
 
 
 async def download(names: list[str]) -> None:
@@ -169,7 +182,7 @@ async def download(names: list[str]) -> None:
                     sys.stdout.write(f"\r{name}: {100 * done // total}% of {gb(total)}")
                     sys.stdout.flush()
 
-                places = keeping.sources(me, weights, me.context(server=False)) if me else [(weights.url, {})]
+                places = keeping.sources(me, weights, me.context(server=False)) if me else [(weights.url, {}, False)]
                 try:
                     if await keeping.fetch(files, weights, session, places, progress):
                         print(f"\r{name}: ready, sha256 checked")

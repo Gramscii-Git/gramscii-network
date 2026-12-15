@@ -345,7 +345,7 @@ async def test_a_device_whose_llama_server_does_not_know_a_model_s_options_neith
 async def test_a_model_with_a_draft_model_has_both_files_downloaded_and_drafts_with_the_device_s_copy(mesh, fake_hub):
     a, b, tiny = mesh
     async with ClientSession() as session:
-        draft = await hub.weights(session, "example/tiny-GGUF", "small-Q8_0.gguf")
+        draft, _ = await hub.weights(session, "example/tiny-GGUF", "small-Q8_0.gguf")
     drafted = replace(tiny, flags=("--spec-type", "draft-simple"), changed=catalogue.now(), draft=draft)
     for node in (a, b):
         node.agent.catalogue = node.agent.catalogue.put(drafted)
@@ -359,7 +359,7 @@ async def test_a_model_with_a_draft_model_has_both_files_downloaded_and_drafts_w
 async def _drafted(tiny, **fields):
     """Tiny with a draft model: small's file."""
     async with ClientSession() as session:
-        draft = await hub.weights(session, "example/tiny-GGUF", "small-Q8_0.gguf")
+        draft, _ = await hub.weights(session, "example/tiny-GGUF", "small-Q8_0.gguf")
     return replace(tiny, flags=("--spec-type", "draft-simple"), changed=catalogue.now(), draft=draft, **fields)
 
 
@@ -378,7 +378,7 @@ async def test_a_device_with_a_model_s_own_file_alone_downloads_its_draft_model_
     status, device, _ = await a.ask("tiny")
     assert status != 200 and device is None and not b.agent.servers.running  # B loads no model without its draft
     monkeypatch.setattr(b.agent, "ready", said)
-    b.agent.plan = Plan({b.me.device: ("tiny",)}, ())
+    b.agent.plan, b.agent.steady = Plan({b.me.device: ("tiny",)}, ()), agent.STEADY  # a share that stayed the same
     monkeypatch.setattr(agent, "POLL", 0.01)
     fetching = asyncio.create_task(b.agent.fetch())
     try:
@@ -652,7 +652,7 @@ async def test_revoking_a_device_without_a_server_hands_a_new_key_to_the_devices
             others = {device: where for device, where in seen.items() if device not in (a.me.device, c.me.device)}
             answered = await peers.answering(a.me, session, others)
             assert answered == [b.me.device]
-            assert await peers.rekey(a.me, session, {c.me.device}, answered, seen) == [b.me.device]
+            assert await peers.rekey(a.me, session, {c.me.device}, answered, seen) == ([b.me.device], [])
         for task in list(b.agent.background):
             await task
         await a.agent._refresh()
@@ -957,3 +957,156 @@ async def test_a_download_stops_when_the_source_sends_more_than_the_file_s_size(
     with pytest.raises(ValueError, match="more than"):
         await a.files.fetch(short, a.agent.session, short.url)
     assert not a.files.partial(short).exists() and not a.files.path(short).exists()
+
+
+async def test_a_device_downloads_only_once_its_share_stayed_the_same_and_stops_a_download_that_left_it(
+    mesh, monkeypatch
+):
+    a, _, tiny = mesh
+    a.agent.plan = Plan({a.me.device: ("tiny",)}, ())
+    assert a.agent.wanted() is None  # a share just made: the devices may not agree yet
+    a.agent.steady = agent.STEADY
+    assert a.agent.wanted() == tiny
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def slow(model):
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(a.agent.keeper, "download", slow)
+    monkeypatch.setattr(agent, "POLL", 0.01)
+    fetching = asyncio.create_task(a.agent.fetch())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        a.agent.plan = Plan({a.me.device: ()}, ())  # the plan gives the model to another device
+        await asyncio.wait_for(stopped.wait(), 5)
+    finally:
+        fetching.cancel()
+
+
+async def test_a_request_whose_llama_server_dies_before_answering_goes_to_another_copy(mesh):
+    a, b, tiny = mesh
+    for node in (a, b):
+        await node.agent.keeper.download(tiny)
+    await a.agent._mesh_round()
+    real = a.servers.acquire
+
+    async def dying(model, queue=True):
+        url = await real(model, queue)
+        a.servers.running[model.name].process.kill()
+        await a.servers.running[model.name].process.wait()
+        return url
+
+    a.servers.acquire = dying
+    status, device, _ = await a.ask("tiny")
+    assert (status, device) == (200, "Mac B")
+
+
+async def test_a_gateway_failure_reaches_the_app_as_json(mesh, monkeypatch):
+    a, _, _ = mesh
+
+    async def broken(request):
+        raise RuntimeError("something unexpected")
+
+    monkeypatch.setattr(a.agent.serving, "_request", broken)
+    status, _, body = await a.ask("tiny")
+    assert status == 500 and body["error"]["type"] == "internal_error"
+
+
+async def test_a_model_larger_than_the_memory_a_device_gives_models_is_not_ready_there_and_not_waited_for(mesh):
+    a, _, tiny = mesh
+    await a.agent.keeper.download(tiny)
+    assert "tiny" in a.agent.ready()
+    a.servers.budget = tiny.memory - 1  # max_memory_gb lowered after the download
+    assert "tiny" not in a.agent.ready()
+    started = time.monotonic()
+    async with ClientSession() as session:
+        url = f"http://127.0.0.1:{a.gateway.port}/v1/embeddings"
+        async with session.post(url, json={"model": "tiny", "input": "ciao"}) as response:
+            assert response.status == 503 and "Retry-After" not in response.headers
+    assert time.monotonic() - started < 5
+
+
+async def test_a_lender_that_could_not_be_reached_is_asked_after_the_others_for_a_while(trio):
+    a, first, second, tiny = trio
+    serving_ = a.agent.serving
+    assert serving_._lenders(tiny)[0] is a.agent.peers[first.me.device]
+    serving_.shunned[first.me.device] = time.monotonic()
+    assert [peer.seen.device for peer in serving_._lenders(tiny)] == [second.me.device, first.me.device]
+    serving_.shunned[first.me.device] = time.monotonic() - serving.SHUNNED
+    assert serving_._lenders(tiny)[0] is a.agent.peers[first.me.device]
+
+
+async def test_a_device_downloads_a_model_from_a_device_of_the_network_that_holds_it_before_the_hub(mesh, fake_hub):
+    a, b, tiny = mesh
+    await b.agent.keeper.download(tiny)
+    assert fake_hub == [tiny.file]
+    await a.agent._mesh_round()
+    await a.agent.keeper.download(tiny)
+    assert a.files.complete(tiny) and fake_hub == [tiny.file]  # from Mac B, not the hub
+    b.agent.settings = replace(b.agent.settings, lend="never")  # a device that does not lend gives no file
+    await a.agent._mesh_round()
+    assert a.agent.keeper.holders(tiny.weights) == ()
+
+
+async def test_a_device_that_sends_a_wrong_file_gives_way_to_the_hub(mesh, fake_hub):
+    a, b, tiny = mesh
+    await b.agent.keeper.download(tiny)
+    b.files.path(tiny.weights).write_bytes(b"x" * tiny.bytes)  # its copy went bad on its disk
+    await a.agent._mesh_round()
+    await a.agent.keeper.download(tiny)
+    assert a.files.complete(tiny) and fake_hub == [tiny.file, tiny.file]
+
+
+async def test_a_device_stops_lending_above_70_percent_and_lends_again_only_below_50(tmp_path, monkeypatch):
+    node = await Node(created(tmp_path / "a", "home"), "Mac A", lend="when-free").start()
+    try:
+        monkeypatch.setattr(hardware, "gpu_use", lambda accelerator, own: (None, 0))
+        for load, lends in ((60, True), (75, False), (60, False), (45, True), (65, True)):
+            monkeypatch.setattr(psutil, "cpu_percent", lambda interval=None, load=load: float(load))
+            await node.agent.measure()
+            assert node.agent.lending() is lends, load
+    finally:
+        await node.close()
+
+
+async def test_the_files_of_removed_models_count_as_room_on_the_disk(mesh):
+    a, _, tiny = mesh
+    await a.agent.keeper.download(tiny)
+    before = a.agent.device().disk
+    a.agent.catalogue = a.agent.catalogue.remove("tiny")
+    assert a.agent.device().disk == before  # the file is still there, and it goes first when the disk is needed
+
+
+async def test_a_revocation_without_a_server_that_stopped_halfway_is_finished(tmp_path, monkeypatch):
+    first = created(tmp_path / "a", "home")
+    b_me = paired(tmp_path / "b", first, None)
+    c_me = paired(tmp_path / "c", first, None)
+    a, b = await Node(first, "Mac A").start(), await Node(b_me, "Mac B").start()
+    try:
+        seen = {b_me.device: Seen(b_me.device, ("127.0.0.1",), b.port)}
+        real = manifest.install
+
+        def cut(me, package):  # the power goes on Mac A once Mac B has the new key, before Mac A installs it
+            if me.device == first.device:
+                raise OSError("power cut")
+            return real(me, package)
+
+        monkeypatch.setattr(manifest, "install", cut)
+        async with ClientSession() as session:
+            with pytest.raises(OSError):
+                await peers.rekey(first, session, {c_me.device}, [b_me.device], seen)
+            assert peers.interrupted(first)
+            assert oct((first.root / peers.PENDING).stat().st_mode & 0o777) == "0o600"
+            monkeypatch.setattr(manifest, "install", real)
+            assert await peers.hand_over(first, session, seen) == ([], [])  # Mac B took it before the cut
+        assert not peers.interrupted(first)
+        held = manifest.load(first.root)
+        assert held.admits(b_me.device) and not held.admits(c_me.device)
+        assert (first.root / "network.pem").read_bytes() == (b_me.root / "network.pem").read_bytes()
+    finally:
+        await a.close()
+        await b.close()

@@ -7,7 +7,7 @@ import psutil
 import pytest
 from conftest import STAND_IN
 
-from gramscii_network import backend, catalogue
+from gramscii_network import backend, catalogue, hardware
 from gramscii_network.backend import Busy, Failed, Files, Full, Running, Servers, probe
 from gramscii_network.catalogue import MIB
 
@@ -169,5 +169,111 @@ async def test_llama_server_drafts_with_the_draft_model_s_file_on_this_device(tm
         assert arguments[arguments.index("--spec-type") + 1] == "draft-simple"
         pool.options -= {"--spec-draft-model"}  # a llama-server that does not know it
         assert not pool.runs(drafted)
+    finally:
+        await pool.close()
+
+
+def _arguments(pool: Servers, name: str) -> list[str]:
+    return psutil.Process(pool.running[name].process.pid).cmdline()
+
+
+async def test_every_slot_has_the_whole_context_of_its_entry_in_a_cache_of_its_own(tmp_path):
+    alone, shared = model("alone"), model("shared", ("-np", "3", "-fa", "on"))
+    assert (alone.slots, shared.slots) == (1, 3) and shared.launch == ("-fa", "on")
+    assert shared.memory - alone.memory == 2 * 2048 * 0  # no cache per token in these files: the context weighs nothing
+    pool = servers(tmp_path, alone.memory + shared.memory)
+    try:
+        await pool.acquire(alone)
+        await pool.acquire(shared)
+        for name, slots in (("alone", 1), ("shared", 3)):
+            arguments = _arguments(pool, name)
+            assert arguments[arguments.index("-c") + 1] == str(2048 * slots)
+            assert arguments.count("-np") == 1 and arguments[arguments.index("-np") + 1] == str(slots)
+            assert "--no-kv-unified" in arguments
+        assert pool.running["shared"].slots == 3
+    finally:
+        await pool.close()
+
+
+async def test_a_model_larger_than_the_memory_this_device_gives_models_is_never_started(tmp_path):
+    chat = model("chat")
+    pool = servers(tmp_path, chat.memory - 1)
+    try:
+        with pytest.raises(Failed, match="more than the"):
+            await pool.acquire(chat)
+        assert pool.running == {}
+    finally:
+        await pool.close()
+
+
+async def test_a_model_that_could_not_load_is_not_started_again_for_a_while(tmp_path):
+    chat = model("chat")
+    pool = servers(tmp_path, chat.memory * 2)
+    try:
+        good = pool.binary
+        pool.binary = "/usr/bin/false"
+        with pytest.raises(Failed, match="stopped while loading"):
+            await pool.acquire(chat)
+        pool.binary = good
+        with pytest.raises(Failed, match=f"less than {backend.AGAIN} seconds ago"):
+            await pool.acquire(chat)  # not started anew for each request
+        pool.failed["chat"] = 0  # the pause is over
+        assert await pool.acquire(chat)
+    finally:
+        await pool.close()
+
+
+async def test_a_model_waits_for_the_memory_the_owner_s_programs_take_and_idle_models_make_room(tmp_path, monkeypatch):
+    chat, embeddings = model("chat"), model("embeddings")
+    pool = servers(tmp_path, chat.memory * 4)
+    try:
+        url = await pool.acquire(chat)
+        monkeypatch.setattr(hardware, "available", lambda: embeddings.memory - 1)  # the owner's programs take the rest
+        with pytest.raises(Busy):
+            await pool.acquire(embeddings)
+        pool.release(chat, url)
+        freed = {"now": embeddings.memory - 1}
+
+        def available() -> int:
+            return freed["now"] + (0 if "chat" in pool.running else chat.memory)
+
+        monkeypatch.setattr(hardware, "available", available)
+        await pool.acquire(embeddings)  # the idle chat model made room
+        assert list(pool.running) == ["embeddings"]
+        pool.shared = False  # a graphics card of its own: the owner's programs use other memory
+        monkeypatch.setattr(hardware, "available", lambda: 0)
+        await pool.acquire(chat)
+    finally:
+        await pool.close()
+
+
+async def test_each_start_of_a_model_writes_a_log_of_its_own_and_keeps_the_one_before(tmp_path):
+    chat = model("chat")
+    pool = servers(tmp_path, chat.memory * 2)
+    try:
+        await pool.acquire(chat)
+        await pool._stop(pool.running["chat"])
+        (tmp_path / "logs" / "chat.log").write_text("the first start")
+        await pool.acquire(chat)
+        assert (tmp_path / "logs" / "chat.log.1").read_text() == "the first start"
+        assert "the first start" not in (tmp_path / "logs" / "chat.log").read_text()
+    finally:
+        await pool.close()
+
+
+async def test_a_llama_server_being_stopped_still_counts_its_memory(tmp_path):
+    chat, embeddings = model("chat"), model("embeddings")
+    pool = servers(tmp_path, chat.memory + embeddings.memory // 2)
+    try:
+        await pool.acquire(chat)
+        stopping = pool.running["chat"]
+        pool.release(chat, stopping.url)
+        pool.stopping.append(stopping)  # stopped by the reaper, its process not yet gone
+        del pool.running["chat"]
+        with pytest.raises(Busy):
+            await pool.acquire(embeddings)
+        pool.stopping.remove(stopping)
+        await pool._stop(stopping)
+        await pool.acquire(embeddings)
     finally:
         await pool.close()

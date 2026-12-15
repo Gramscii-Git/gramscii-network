@@ -1,7 +1,8 @@
 """The peer door: the TLS door the other computers of the network reach. It answers only the computers the manifest
 admits, each showing the certificate it declares (phones reach the phone door, phones.py), and serves what this
-device's role offers them: on every device its state and the models it lends; without a server its catalogue, its
-manifest and a new network key; on the server, registrations and model files."""
+device's role offers them: on every device its state, the models it lends and the model files it holds; without a
+server its catalogue, its manifest and a new network key; on the server, registrations, and the model files it fetches
+for its members."""
 
 import logging
 import time
@@ -12,7 +13,7 @@ from aiohttp import web
 from . import identity, manifest, peers
 from .discovery import Seen
 from .peers import Peer
-from .reports import Once
+from .reports import Once, contained
 from .serving import DEVICE, TAIL, error
 
 if TYPE_CHECKING:
@@ -25,7 +26,7 @@ class Door:
     def __init__(self, agent: "Agent"):
         self.agent = agent
         self.runner: web.AppRunner | None = None
-        self.address: tuple[str, int] | None = None
+        self.address: tuple[tuple[str, ...], int] | None = None
         self.refused = Once("devices refused at the door")
         self.phones = Once("phones refused at the door between computers")
         self.registrations = Once("registrations refused")
@@ -101,12 +102,19 @@ class Door:
         return web.json_response(agent.view())
 
     async def file(self, request: web.Request) -> web.StreamResponse:
-        """A model file, for a member that downloads it from the server."""
+        """A model file, for a device that downloads it from this one rather than from the hub: from the server for a
+        member, from a device that holds it for a device without a server. A device other than the server gives only
+        the files it holds, and only while it lends."""
         agent = self.agent
         held = agent.catalogue.holding(request.match_info["sha256"])
         if held is None:
             return error(404, "the catalogue has no such file", "not_found")
         model, weights = held
+        if agent.me.role != "server":
+            if not agent.files.ready(weights):
+                return error(404, f"{agent.machine.name} does not hold this file", "not_found")
+            if not agent.lending():
+                return error(503, f"{agent.machine.name} is busy with its owner's work", "busy")
         if agent.files.ready(weights):
             return web.FileResponse(agent.files.path(weights))
         if model.name not in agent.keeper.mirroring and time.monotonic() >= agent.keeper.waiting.get(model.name, 0):
@@ -115,25 +123,28 @@ class Door:
 
     def app(self) -> web.Application:
         role = self.agent.me.role
-        app = web.Application(client_max_size=64 << 20, middlewares=[self.admitted])
+        app = web.Application(client_max_size=64 << 20, middlewares=[contained, self.admitted])
         app.router.add_get("/state", self.send_state)
         app.router.add_post(f"/v1/{TAIL}", self.agent.serving.lend)
+        app.router.add_get("/files/{sha256:[0-9a-f]{64}}", self.file)
         if role == "mesh":
             app.router.add_get("/catalogue", self.send_catalogue)
             app.router.add_get("/manifest", self.send_manifest)
             app.router.add_post("/rekey", self.rekey)
         if role == "server":
             app.router.add_post("/register", self.register)
-            app.router.add_get("/files/{sha256:[0-9a-f]{64}}", self.file)
         return app
 
-    async def open(self, host: str, port: int) -> None:
-        """Opens the door with the network's current key, closing the one opened before."""
+    async def open(self, hosts: str | tuple[str, ...], port: int) -> None:
+        """Opens the door at each of `hosts` with the network's current key, closing the one opened before."""
+        hosts = (hosts,) if isinstance(hosts, str) else tuple(hosts)
         await self.close()
         self.runner = web.AppRunner(self.app(), access_log=None, shutdown_timeout=1.0)
         await self.runner.setup()
-        await web.TCPSite(self.runner, host, port, ssl_context=self.agent.me.context(server=True)).start()
-        self.address = (host, port)
+        context = self.agent.me.context(server=True)
+        for host in hosts:
+            await web.TCPSite(self.runner, host, port, ssl_context=context).start()
+        self.address = (hosts, port)
 
     async def reopen(self) -> None:
         """The door again where it was open, with the network's current key."""

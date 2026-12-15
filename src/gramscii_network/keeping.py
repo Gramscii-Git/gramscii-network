@@ -1,6 +1,7 @@
-"""The model files a device keeps. It downloads those of its share, from the server for a member and from Hugging Face
-otherwise; on the server it fetches the file a member asks for; and it deletes the files it holds for nothing, when
-the disk is needed for its share or a day after it first saw their model removed."""
+"""The model files a device keeps. It downloads those of its share, from the server for a member, and otherwise from
+the devices of the network that hold them before Hugging Face; on the server it fetches the file a member asks for;
+and it deletes the files it holds for nothing, when the disk is needed for its share or a day after it first saw their
+model removed."""
 
 import json
 import logging
@@ -11,6 +12,7 @@ from aiohttp import ClientConnectorError, ClientError, ClientResponseError, Clie
 
 from . import catalogue, hardware, identity
 from .backend import Downloading, Files
+from .discovery import Seen
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -23,28 +25,53 @@ GRACE = 86400  # seconds a removed model's file stays, so a model removed by mis
 SEEN = "removed.json"  # when this device first saw each removed model removed, kept across restarts
 
 
-def sources(me: identity.Identity, weights: catalogue.Weights, client_ssl) -> list[tuple[str, dict]]:
-    """Where this device downloads a model file from, in the order to try: each address of the server for a member,
-    Hugging Face otherwise."""
-    if me.role != "member":
-        return [(weights.url, {})]
-    server = me.server
-    options = {"ssl": client_ssl, "server_hostname": identity.hostname(server["device"])}
-    return [(f"https://{address}:{server['port']}/files/{weights.sha256}", options) for address in server["addresses"]]
+Place = tuple[str, dict, bool]  # a url, the options to reach it, and whether the next place is tried when it fails
+
+
+def sources(
+    me: identity.Identity, weights: catalogue.Weights, client_ssl, holders: tuple[Seen, ...] = ()
+) -> list[Place]:
+    """Where this device downloads a model file from, in the order to try: each address of the server for a member;
+    otherwise each device of the network that holds the file, `holders`, then Hugging Face. The file's sha256 is
+    checked whoever sends it."""
+    if me.role == "member":
+        server = me.server
+        options = {"ssl": client_ssl, "server_hostname": identity.hostname(server["device"])}
+        return [
+            (f"https://{address}:{server['port']}/files/{weights.sha256}", options, False)
+            for address in server["addresses"]
+        ]
+    near = [
+        (
+            f"https://{address}:{seen.port}/files/{weights.sha256}",
+            {"ssl": client_ssl, "server_hostname": identity.hostname(seen.device)},
+            True,
+        )
+        for seen in holders
+        for address in seen.addresses
+    ]
+    return [*near, (weights.url, {}, False)]
 
 
 def _sha256s(models) -> set[str]:
     return {weights.sha256 for model in models for weights in model.files}
 
 
-async def fetch(files: Files, weights: catalogue.Weights, session: ClientSession, places, progress=None) -> bool:
-    """Downloads the file from the first of `places` that can be reached; False when none can."""
-    for url, options in places:
+async def fetch(
+    files: Files, weights: catalogue.Weights, session: ClientSession, places: list[Place], progress=None
+) -> bool:
+    """Downloads the file from the first of `places` that can be reached; False when none can. A place that may fail
+    gives way to the next one whatever goes wrong, a file whose sha256 is not the catalogue's included."""
+    for url, options, fallible in places:
         try:
             await files.fetch(weights, session, url, progress, **options)
             return True
         except (ClientConnectorError, ConnectionTimeoutError):
             continue
+        except (ClientError, TimeoutError, ValueError) as failure:
+            if not fallible:
+                raise
+            log.info("%s did not come from %s (%s): asking the next source", weights.file, url, failure)
     return False
 
 
@@ -115,7 +142,8 @@ class Keeper:
         log.info("downloading %s (%.1f GB)", model.name, model.size / 1e9)
         try:
             for weights in model.files:
-                if not await fetch(agent.files, weights, agent.session, sources(agent.me, weights, agent.client_ssl)):
+                places = sources(agent.me, weights, agent.client_ssl, self.holders(weights))
+                if not await fetch(agent.files, weights, agent.session, places):
                     self.waiting[model.name] = time.monotonic() + RETRY
                     log.warning(
                         "download of %s failed, retrying in %d minutes: no address answers", model.name, RETRY // 60
@@ -132,6 +160,17 @@ class Keeper:
         except (ClientError, TimeoutError, OSError, ValueError) as error:
             self.waiting[model.name] = time.monotonic() + RETRY
             log.warning("download of %s failed, retrying in %d minutes: %s", model.name, RETRY // 60, error)
+
+    def holders(self, weights: catalogue.Weights) -> tuple[Seen, ...]:
+        """The devices that lend now and hold the file ready, the least busy first: they give it faster than the hub,
+        without going outside the network."""
+        names = {model.name for model in self.agent.catalogue.models if weights in model.files}
+        peers = [
+            peer
+            for peer in self.agent.peers.values()
+            if peer.state and peer.state["lending"] and names & set(peer.state["ready"])
+        ]
+        return tuple(peer.seen for peer in sorted(peers, key=lambda peer: peer.state["active"]))
 
     async def mirror(self, model: catalogue.Model) -> None:
         """On the server: fetches a model file a member asked for and the plan did not give the server."""

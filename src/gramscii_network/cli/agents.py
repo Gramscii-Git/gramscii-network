@@ -5,6 +5,8 @@ import json
 from .. import catalogue, identity
 from .network import gateway, gateway_port
 
+AGENTS = 32768  # tokens of context below which a coding agent's requests often do not fit
+
 
 def connect(args) -> None:
     """How the apps and agents of this device reach the network's models through its gateway."""
@@ -25,6 +27,11 @@ def connect(args) -> None:
             f" models: {', '.join(names) or 'none yet'}."
         )
     print(f"It asks no key: where an app needs one, any text does. The settings below use {name}.")
+    if name in models and context < AGENTS:
+        print(
+            f"{name} reads {context:,} tokens of context in each request: coding agents send more, often past"
+            f" {AGENTS:,}, and get an error when a request does not fit. Add a model with a larger --context for them."
+        )
     print(f"""
 Any app of the OpenAI format:
   export OPENAI_BASE_URL={base}/v1

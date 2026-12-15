@@ -4,7 +4,10 @@ needs it and stops after IDLE seconds without one, so the owner gets the memory 
 import asyncio
 import fcntl
 import hashlib
+import os
+import platform
 import re
+import shutil
 import socket
 import subprocess
 import time
@@ -15,12 +18,18 @@ from pathlib import Path
 import psutil
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
+from . import hardware
 from .catalogue import DRAFT, SPECULATIVE, Model, Weights
 
-IDLE = 300  # seconds a model stays loaded without requests
+IDLE = 300  # seconds a model stays loaded without requests, unless the settings say otherwise
 START = 300  # seconds a model may take to load
+AGAIN = 60  # seconds a model that could not load is not tried again, so each request does not start it anew
 CONNECT = 10  # seconds to reach an address before trying the next one
-GIVEN = frozenset({"-m", "--alias", "--host", "--port", "-c", "-ngl"})  # the options every llama-server is started with
+# The options every llama-server is started with.
+GIVEN = frozenset({"-m", "--alias", "--host", "--port", "-c", "-np", "-ngl"})
+SEPARATE = "--no-kv-unified"  # each slot keeps a cache of its own, so one request cannot spend another's context
+# A Mac that answers a request stays awake until it ends: a request a device took always finishes.
+CAFFEINATE = shutil.which("caffeinate") if platform.system() == "Darwin" else None
 
 
 class Busy(Exception):
@@ -248,20 +257,42 @@ def _options(listed: str) -> frozenset[str]:
 class Servers:
     """One llama-server per loaded model, within the device's memory budget."""
 
-    def __init__(self, files: Files, budget: int, binary: str, logs: Path):
+    def __init__(self, files: Files, budget: int, binary: str, logs: Path, shared: bool = True, idle: int = IDLE):
         self.files = files
         self.budget = budget
         self.binary = binary
         self.version, self.options = required(binary)
         self.logs = logs
+        self.shared = shared  # the models take the memory the owner's programs use too: no graphics card of their own
+        self.idle = idle
         self.running: dict[str, Running] = {}
+        self.stopping: list[Running] = []  # stopped and not yet gone: their memory is still taken
         self.locks: dict[str, asyncio.Lock] = {}
         self.room = asyncio.Lock()  # one start at a time decides what memory it takes, and takes it
         self.owner_memory = 0  # accelerator memory the owner's programs take now, where it is apart (agent.measure)
+        self.failed: dict[str, float] = {}  # model -> until when it is not started again, after it could not load
+        self.awake: subprocess.Popen | None = None
 
     @property
     def active(self) -> int:
         return sum(server.active for server in self.running.values())
+
+    def _stay_awake(self) -> None:
+        """On a Mac, keeps it from sleeping while a request runs here, and lets it sleep again once none does."""
+        if self.active and self.awake is None and CAFFEINATE:
+            self.awake = subprocess.Popen(
+                [CAFFEINATE, "-i", "-w", str(os.getpid())],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        elif not self.active and self.awake is not None:
+            self.awake.terminate()
+            try:
+                self.awake.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.awake.kill()
+            self.awake = None
 
     def pids(self) -> set[int]:
         return {server.process.pid for server in self.running.values()}
@@ -288,6 +319,13 @@ class Servers:
         if not self.runs(model):
             unknown = ", ".join(sorted(model.options - self.options))
             raise Failed(f"llama-server {self.version} does not know {unknown}, which {model.name} needs: update it")
+        if model.memory > self.budget:
+            raise Failed(
+                f"{model.name} needs {model.memory / 1e9:.1f} GB loaded, more than the {self.budget / 1e9:.1f} GB this"
+                " device gives models"
+            )
+        if time.monotonic() < self.failed.get(model.name, 0):
+            raise Failed(f"{model.name} could not load here less than {AGAIN} seconds ago")
         async with self.locks.setdefault(model.name, asyncio.Lock()):
             server = self.running.get(model.name)
             if server is None or server.process.returncode is not None:
@@ -297,6 +335,7 @@ class Servers:
             else:
                 server.active += 1
             server.used = time.monotonic()
+            self._stay_awake()
             return server.url
 
     def release(self, model: Model, url: str) -> None:
@@ -305,12 +344,21 @@ class Servers:
         if server is not None and server.url == url:
             server.active -= 1
             server.used = time.monotonic()
+        self._stay_awake()
 
     async def _make_room(self, model: Model) -> None:
-        def taken() -> int:
-            return sum(server.model.memory for server in self.running.values())
+        """Stops idle models, the least recently used first, until `model` fits the budget and, where the models share
+        the owner's memory, the memory free now; raises Busy when the models in use leave it no room."""
 
-        while taken() + model.memory > self.budget - self.owner_memory:
+        def taken() -> int:
+            return sum(server.model.memory for server in [*self.running.values(), *self.stopping])
+
+        def short() -> bool:
+            if taken() + model.memory > self.budget - self.owner_memory:
+                return True
+            return self.shared and hardware.available() < model.memory
+
+        while short():
             idle = [server for server in self.running.values() if server.active == 0]
             if not idle:
                 raise Busy(model.name)
@@ -325,15 +373,23 @@ class Servers:
             self.running[model.name] = server
         try:
             await self._loaded(server)
+        except Failed:
+            self.failed[model.name] = time.monotonic() + AGAIN
+            await self._stop(server)
+            raise
         except BaseException:
             await self._stop(server)
             raise
+        self.failed.pop(model.name, None)
         return server
 
     async def _spawn(self, model: Model) -> Running:
         port = _free_port()
         self.logs.mkdir(parents=True, exist_ok=True)
-        with (self.logs / f"{model.name}.log").open("ab") as log:
+        path = self.logs / f"{model.name}.log"
+        if path.exists():  # each start writes a log of its own; the one before stays beside it, and no older one
+            path.replace(path.with_name(f"{model.name}.log.1"))
+        with path.open("wb") as log:
             process = await asyncio.create_subprocess_exec(
                 self.binary,
                 "-m",
@@ -345,13 +401,18 @@ class Servers:
                 "127.0.0.1",
                 "--port",
                 str(port),
+                # Every slot has the whole context of the entry, in a cache of its own where llama-server can keep
+                # them apart: a request never runs out of context because others run beside it.
                 "-c",
-                str(model.context),
+                str(model.context * model.slots),
+                "-np",
+                str(model.slots),
+                *((SEPARATE,) if SEPARATE in self.options else ()),
                 "-ngl",
                 "999",
                 # The prompts llama-server keeps in memory besides its slots are not in the model's memory: none.
                 *(("--cache-ram", "0") if "--cache-ram" in self.options else ()),
-                *model.flags,
+                *model.launch,
                 *((DRAFT, str(self.files.path(model.draft))) if model.draft else ()),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=log,
@@ -394,24 +455,32 @@ class Servers:
         server.slots = slots
 
     async def _stop(self, server: Running) -> None:
-        self.running.pop(server.model.name, None)
-        if server.process.returncode is None:
-            server.process.terminate()
-            try:
-                await asyncio.wait_for(server.process.wait(), 20)
-            except TimeoutError:
-                server.process.kill()
-                await server.process.wait()
+        """Stops a llama-server; its memory counts as taken until its process is gone."""
+        if self.running.get(server.model.name) is server:
+            del self.running[server.model.name]
+        self.stopping.append(server)
+        try:
+            if server.process.returncode is None:
+                server.process.terminate()
+                try:
+                    await asyncio.wait_for(server.process.wait(), 20)
+                except TimeoutError:
+                    server.process.kill()
+                    await server.process.wait()
+        finally:
+            self.stopping.remove(server)
+            self._stay_awake()
 
     async def reap(self) -> None:
-        """Stops the models idle for IDLE seconds; runs for ever."""
+        """Stops the models idle for `idle` seconds; runs for ever."""
         while True:
             await asyncio.sleep(15)
             now = time.monotonic()
             for server in list(self.running.values()):
-                if server.active == 0 and now - server.used > IDLE:
+                if server.active == 0 and now - server.used > self.idle:
                     await self._stop(server)
 
     async def close(self) -> None:
         for server in list(self.running.values()):
             await self._stop(server)
+        self._stay_awake()

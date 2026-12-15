@@ -16,6 +16,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import secrets
 import ssl
 import struct
@@ -31,6 +32,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import identity, pairing
 from .discovery import addresses
+from .reports import contained
 from .serving import TAIL, error
 
 if TYPE_CHECKING:
@@ -46,6 +48,16 @@ SESSION = 12 * 3600  # seconds a phone's session lasts
 ONLINE = 60  # seconds since its last report a phone counts as online
 REPORT = {"version": str, "storage": int, "memory": float, "wasm_memory": int, "gpu": str}  # what a phone reports
 PHONE = web.RequestKey("phone", str)  # the phone a request comes from
+# What the web app may load and reach: its own files and this door, nothing else. Its WebAssembly is compiled by the
+# browser ('wasm-unsafe-eval'), and no script, style or frame comes from elsewhere or from inside a page.
+GUARDED = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self';"
+        " img-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
 
 
 def fingerprint(root: Path) -> str:
@@ -63,7 +75,7 @@ def _reported(data: dict) -> dict:
         wrong = (
             isinstance(value, bool) or not isinstance(value, accepted) or (isinstance(value, str) and len(value) > 200)
         )
-        if value is not None and wrong:
+        if value is not None and (wrong or (isinstance(value, float) and not math.isfinite(value))):
             raise ValueError(f"{key} is not a {kind.__name__}")
         kept[key] = value
     return kept
@@ -137,16 +149,18 @@ class Phones:
             return error(503, "the web app is not built: run web/build.sh in the repository", "not_built")
         if path.parent != APP or path.suffix not in TYPES or not path.is_file():
             return error(404, "no such file", "not_found")
-        return web.FileResponse(path, headers={"Content-Type": TYPES[path.suffix], "Cache-Control": "no-cache"})
+        headers = {"Content-Type": TYPES[path.suffix], "Cache-Control": "no-cache", **GUARDED}
+        return web.FileResponse(path, headers=headers)
 
     # Pairing.
 
     async def pair(self, request: web.Request) -> web.Response:
         """A step of pairing, forwarded to the invitation open on this computer, which asks its owner."""
         invitation = self.agent.me.root / INVITATION
-        if not invitation.exists():
+        try:
+            port = int(json.loads(invitation.read_text())["port"])
+        except (OSError, ValueError, KeyError, TypeError):
             return error(409, "no invitation is open on this computer: run `gramscii-network invite` there", "closed")
-        port = json.loads(invitation.read_text())["port"]
         try:
             async with self.agent.session.post(
                 f"http://127.0.0.1:{port}/{request.match_info['step']}",
@@ -156,9 +170,9 @@ class Phones:
             ) as answer:
                 body = await answer.json()
                 if answer.status != 200:
-                    return error(answer.status, body["error"], "pairing")
+                    return error(answer.status, str(body.get("error")), "pairing")
                 return web.json_response(body)
-        except (ClientError, TimeoutError):
+        except (ClientError, TimeoutError, ValueError, AttributeError):
             return error(409, "the invitation on this computer has closed", "closed")
 
     # Sessions.
@@ -182,8 +196,13 @@ class Phones:
 
     async def session(self, request: web.Request) -> web.Response:
         """A phone proves itself by signing a challenge (ECDSA P-256, SHA-256, DER) with the key the manifest declares
-        for it; it gets a token for SESSION seconds."""
-        data = await request.json()
+        for it; it gets a token for SESSION seconds, and any session it opened before ends."""
+        try:
+            data = await request.json()
+        except ValueError:
+            return error(400, "the body is not JSON", "invalid_request_error")
+        if not isinstance(data, dict):
+            return error(400, "the body is not a JSON object", "invalid_request_error")
         device, challenge, signature = data.get("device"), data.get("challenge"), data.get("signature")
         now = time.monotonic()
         raw = self._given(challenge) if isinstance(challenge, str) else None
@@ -203,7 +222,8 @@ class Phones:
         if raw in self.used:
             return error(403, "the challenge is unknown or expired: ask for a new one", "forbidden")
         self.used[raw] = until
-        self.sessions = {key: held for key, held in self.sessions.items() if held[1] > now}
+        # One session for each phone: however often it signs in, it holds no more than one token.
+        self.sessions = {key: held for key, held in self.sessions.items() if held[1] > now and held[0] != device}
         token = secrets.token_urlsafe(32)
         self.sessions[token] = (device, now + SESSION)
         return web.json_response({"token": token, "network": self.agent.me.network, "name": entry.name})
@@ -223,8 +243,11 @@ class Phones:
         """What a phone could hold: its storage quota, its memory, the WebAssembly memory it could take, its GPU."""
         device = request[PHONE]
         try:
-            report = _reported(await request.json())
-        except (ValueError, AttributeError) as refusal:
+            data = await request.json()
+            if not isinstance(data, dict):
+                raise ValueError("a report is a JSON object")
+            report = _reported(data)
+        except ValueError as refusal:
             return error(400, str(refusal), "invalid_request_error")
         entry = self.agent.manifest.get(device)
         if device not in self.reports:
@@ -237,7 +260,7 @@ class Phones:
 
     def phone_app(self) -> web.Application:
         serving = self.agent.serving
-        app = web.Application(client_max_size=64 << 20, middlewares=[self.signed_in])
+        app = web.Application(client_max_size=64 << 20, middlewares=[contained, self.signed_in])
         app.router.add_get("/", self.app_file)
         app.router.add_get("/{name:[A-Za-z0-9_.-]+}", self.app_file)
         app.router.add_post("/pair/{step:commit|reveal}", self.pair)
@@ -250,16 +273,19 @@ class Phones:
         return app
 
     def page_app(self) -> web.Application:
-        app = web.Application()
+        app = web.Application(middlewares=[contained])
         app.router.add_get("/", self.page)
         app.router.add_get("/gramscii-network.crt", self.certificate)
         return app
 
-    async def open(self, host: str, phone_port: int, certificate_port: int) -> None:
-        """Opens both doors, the phone door with a certificate made now for this computer's current addresses."""
+    async def open(self, hosts: str | tuple[str, ...], phone_port: int, certificate_port: int) -> None:
+        """Opens both doors at each of `hosts`, the phone door with a certificate made now for this computer's current
+        addresses."""
+        hosts = (hosts,) if isinstance(hosts, str) else tuple(hosts)
         await self.close()
         me = self.agent.me
-        certificate = identity.browser_certificate(me, sorted({*addresses(), "127.0.0.1"}))
+        own = addresses(self.agent.settings.subnets)
+        certificate = identity.browser_certificate(me, sorted({*own, "127.0.0.1"}))
         identity.store(me.root / "browser.pem", certificate.encode(), secret=False)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -267,8 +293,9 @@ class Phones:
         for app, port, tls in ((self.phone_app(), phone_port, context), (self.page_app(), certificate_port, None)):
             runner = web.AppRunner(app, access_log=None, shutdown_timeout=1.0)
             await runner.setup()
-            await web.TCPSite(runner, host, port, ssl_context=tls).start()
             self.runners.append(runner)
+            for host in hosts:
+                await web.TCPSite(runner, host, port, ssl_context=tls).start()
 
     async def close(self) -> None:
         for runner in self.runners:

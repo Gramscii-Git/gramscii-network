@@ -6,6 +6,7 @@ from aiohttp import ClientSession
 from . import catalogue, gguf
 from .catalogue import Model, Weights, now
 
+DEFAULT_CONTEXT = 8192  # tokens of context of each request, when `add` is not told
 HEADER = 1 << 20  # the first bytes of a GGUF file read for its header, four times more while the header goes on
 LONGEST = 256 << 20  # a header longer than this is not read
 
@@ -18,7 +19,9 @@ async def _json(session: ClientSession, url: str):
         return await response.json()
 
 
-async def _cache_per_token(session: ClientSession, url: str) -> int:
+async def _header(session: ClientSession, url: str) -> tuple[int, int | None]:
+    """What the file's header says: the bytes of cache each token of context takes, and the context the model was
+    trained for, None when it does not say."""
     size = HEADER
     while True:
         async with session.get(url, headers={"Range": f"bytes=0-{size - 1}"}) as response:
@@ -27,7 +30,7 @@ async def _cache_per_token(session: ClientSession, url: str) -> int:
             while len(head) < size and (chunk := await response.content.read(size - len(head))):
                 head += chunk
         try:
-            return gguf.cache_per_token(head)
+            return gguf.cache_per_token(head), gguf.trained_context(head)
         except gguf.Short:
             if size >= LONGEST:
                 raise SystemExit(f"The header of {url} is longer than {LONGEST >> 20} MB: it is not read.") from None
@@ -36,9 +39,12 @@ async def _cache_per_token(session: ClientSession, url: str) -> int:
             raise SystemExit(f"The header of {url} does not say what its context takes: {refusal}.") from None
 
 
-async def weights(session: ClientSession, repo: str, file: str | None, option: str = "--file") -> Weights:
+async def weights(
+    session: ClientSession, repo: str, file: str | None, option: str = "--file"
+) -> tuple[Weights, int | None]:
     """A GGUF file of `repo`, the only one or `file`, pinned to the repository's current revision, with its sha256,
-    its size and the cache its context takes per token; `option` is the one that names `file`."""
+    its size and the cache its context takes per token; `option` is the one that names `file`. With it, the context
+    the model was trained for, None when its header does not say."""
     info = await _json(session, f"{catalogue.HUB}/api/models/{repo}")
     if info.get("gated"):
         raise SystemExit(f"{repo} asks every user to accept its terms first: the network downloads only open models.")
@@ -56,8 +62,9 @@ async def weights(session: ClientSession, repo: str, file: str | None, option: s
         raise SystemExit("Models split over several files are not supported yet: choose a single-file GGUF.")
     lfs = files[file]["lfs"]
     url = f"{catalogue.HUB}/{repo}/resolve/{revision}/{file}"
+    cache, trained = await _header(session, url)
     try:
-        return Weights(url, lfs["oid"], int(lfs["size"]), await _cache_per_token(session, url))
+        return Weights(url, lfs["oid"], int(lfs["size"]), cache), trained
     except ValueError as refusal:
         raise SystemExit(f"{repo} cannot enter the catalogue: {refusal}.") from None
 
@@ -67,12 +74,21 @@ async def resolve(
     repo: str,
     file: str | None,
     name: str | None,
-    context: int,
+    context: int | None,
     flags: tuple[str, ...],
     draft: Weights | None = None,
 ) -> Model:
-    """A catalogue entry for a GGUF file of `repo`, with `draft` as its draft model."""
-    found = await weights(session, repo, file)
+    """A catalogue entry for a GGUF file of `repo`, with `draft` as its draft model. `context`, the tokens of each
+    request, is DEFAULT_CONTEXT when not given, or the context the model was trained for when that is less; a
+    context beyond what it was trained for is refused."""
+    found, trained = await weights(session, repo, file)
+    if context is None:
+        context = min(DEFAULT_CONTEXT, trained or DEFAULT_CONTEXT)
+    elif trained and context > trained:
+        raise SystemExit(
+            f"{repo} was trained for {trained:,} tokens of context: --context {context:,} would answer past what it"
+            " can read. Choose at most that."
+        )
     try:
         return Model(
             name or found.file.removesuffix(".gguf").lower(),

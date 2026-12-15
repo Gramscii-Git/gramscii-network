@@ -38,6 +38,11 @@ def memory_budget(hardware: Hardware, max_memory: int | None) -> int:
     return max(0, budget)
 
 
+def available() -> int:
+    """Memory free for a new program now, as the system counts it: what the owner's programs leave."""
+    return psutil.virtual_memory().available
+
+
 def disk_free(path: Path) -> int:
     """Free bytes now where the model files are kept."""
     return shutil.disk_usage(path).free

@@ -66,6 +66,7 @@ HELP = [
     "--port PORT   port to listen",
     "-cram, --cache-ram N   maximum cache size in MiB",
     "-np,   --parallel N   server slots",
+    "-kvu,  --kv-unified, -no-kvu, --no-kv-unified   use single unified KV buffer shared across all sequences",
     "-fa,   --flash-attn [on|off|auto]   set Flash Attention use",
     "--spec-type none,draft-simple,ngram-simple,ngram-mod",
     "                      types of speculative decoding, sized by --spec-ngram-mod-n-max for ngram-mod",
@@ -164,6 +165,12 @@ def nothing_reported_yet(monkeypatch):
             for attribute, value in list(vars(module).items()):
                 if isinstance(value, reports.Once):
                     monkeypatch.setattr(module, attribute, reports.Once(value.kind))
+
+
+@pytest.fixture(autouse=True)
+def roomy_memory(monkeypatch):
+    """Every device of the tests has 64 GiB free for a new program, whatever the machine running them has free."""
+    monkeypatch.setattr(hardware, "available", lambda: 64 * GIB)
 
 
 @pytest.fixture(autouse=True)

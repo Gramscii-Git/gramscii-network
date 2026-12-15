@@ -7,6 +7,8 @@ line, since part of it may come from elsewhere."""
 import logging
 import time
 
+from aiohttp import web
+
 log = logging.getLogger("gramscii-network")
 
 LIMIT = 256
@@ -43,3 +45,20 @@ class Once:
 
 def _of(device: str | None) -> str:
     return f" of device {device}" if device else ""
+
+
+_failures = Once("requests that failed")
+
+
+@web.middleware
+async def contained(request: web.Request, handler) -> web.StreamResponse:
+    """A request whose handling fails gets a refusal in JSON, as /v1 clients read them, and the failure reaches the
+    log as any refusal does: a body of another shape, sent by whoever reaches a door, fills neither."""
+    try:
+        return await handler(request)
+    except web.HTTPException:
+        raise
+    except Exception as failure:  # noqa: BLE001 - every failure a request causes is answered, none stops a door
+        _failures.warn(f"{request.method} {request.path} failed: {failure!r}")
+        body = {"error": {"message": "this request could not be handled", "type": "internal_error"}}
+        return web.json_response(body, status=500)

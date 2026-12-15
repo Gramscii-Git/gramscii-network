@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .manifest import check_request
+from .reports import contained
 
 WINDOW = 180  # seconds an invitation stays open
 SERVICE = "_gramscii-pair._tcp.local."
@@ -54,7 +55,7 @@ class Invitation:
         self.done = asyncio.get_running_loop().create_future()
 
     def app(self) -> web.Application:
-        app = web.Application()
+        app = web.Application(middlewares=[contained])
         app.router.add_post("/commit", self._commit)
         app.router.add_post("/reveal", self._reveal)
         return app
@@ -66,30 +67,41 @@ class Invitation:
     async def _commit(self, request: web.Request) -> web.Response:
         if self.commitment is not None:
             return web.json_response({"error": "this invitation is already in use"}, status=409)
-        self.commitment = _unb64((await request.json())["commitment"])
-        if len(self.commitment) != 32:
-            self._finish(False)
+        try:
+            commitment = _unb64((await request.json())["commitment"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return web.json_response({"error": "the commitment is not read"}, status=400)
+        if len(commitment) != 32:
             return web.json_response({"error": "bad commitment"}, status=400)
+        self.commitment = commitment
         return web.json_response({"public": _b64(_public(self.key))})
 
     async def _reveal(self, request: web.Request) -> web.Response:
         if self.commitment is None or self.done.done():
             return web.json_response({"error": "no pairing in progress"}, status=409)
-        data = await request.json()
-        other, nonce, asked = _unb64(data["public"]), _unb64(data["nonce"]), data["request"]
+        try:
+            return await self._paired(request)
+        finally:
+            self._finish(False)  # whatever went wrong, the invitation closes: it admits one device, once
+
+    async def _paired(self, request: web.Request) -> web.Response:
+        try:
+            data = await request.json()
+            other, nonce, asked = _unb64(data["public"]), _unb64(data["nonce"]), data["request"]
+            if len(other) != 32 or not isinstance(asked, str):
+                raise ValueError("a key of another size, or a request that is not text")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return web.json_response({"error": "the reveal is not read"}, status=400)
         if hashlib.sha256(other + nonce + asked.encode()).digest() != self.commitment:
-            self._finish(False)
             return web.json_response({"error": "the request does not match its commitment"}, status=403)
         try:
             wanted = json.loads(asked)
             check_request(wanted)
         except (ValueError, TypeError, AttributeError) as refusal:
-            self._finish(False)
             return web.json_response({"error": f"the request is not valid: {refusal}"}, status=400)
         transcript = self.commitment + _public(self.key) + other
         key, digits = _agree(self.key, other, transcript)
         if not await self.confirm(digits, wanted):
-            self._finish(False)
             return web.json_response({"error": "refused on the other device"}, status=403)
         bundle = self.bundle(wanted)
         sealed_nonce = os.urandom(12)

@@ -71,3 +71,10 @@ def cache_per_token(head: bytes) -> int:
     key = pairs.get(f"{architecture}.attention.key_length", width)
     value = pairs.get(f"{architecture}.attention.value_length", width)
     return sum(kv_heads) * (key + value) * 2
+
+
+def trained_context(head: bytes) -> int | None:
+    """The tokens of context the model was trained for, as its header says; None when it does not say."""
+    pairs = metadata(head)
+    value = pairs.get(f"{pairs['general.architecture']}.context_length")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
