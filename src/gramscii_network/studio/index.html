@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gramscii Network</title>
+  <link rel="stylesheet" href="/studio.css">
+  <script defer src="/studio.js"></script>
+</head>
+<body>
+<header><strong><span class="mark" aria-hidden="true">✳</span> gramscii <span>network</span></strong>
+  <span id="release"></span><button id="theme" aria-label="Change colour scheme">◐</button>
+  <button id="quit">Close Studio</button></header>
+<main>
+  <p id="error" role="alert" hidden></p>
+  <div id="status" role="status">Connecting to this computer…</div>
+  <section id="welcome" hidden>
+    <div class="hero"><small>YOUR PRIVATE NETWORK</small>
+      <h1>One space.<br><em>All your computers.</em></h1>
+      <p>Run a model here or borrow one from a computer you trust. Your messages stay on the network.</p>
+      <div id="hardware" class="glass"></div>
+    </div>
+    <div class="glass setup">
+      <h2>Start your network</h2>
+      <form id="create"><label for="name">Give your network a name</label>
+        <input id="name" required maxlength="64" placeholder="Network name" autocomplete="off">
+        <button class="primary">Create network →</button></form>
+      <hr><h2>Already have one?</h2>
+      <p>Use the same Wi-Fi and compare the code with the other computer.</p>
+      <button id="join">Join a network</button>
+      <p class="note">Both options set up llama-server and start the network service at login. Creating a network makes this computer an administrator.</p>
+    </div>
+  </section>
+  <section id="service" class="glass" hidden>
+    <small>COMPUTER SETUP</small><h2 id="serviceName"></h2><p id="reason"></p>
+    <p>Check llama-server and start this version of the service at login. This restarts the local service and can interrupt active requests.</p>
+    <button id="install" class="primary">Set up service</button>
+  </section>
+  <section id="dashboard" hidden>
+    <aside>
+      <div class="glass orbit">
+        <small>PRIVATE NETWORK</small><h2 id="title"></h2>
+        <canvas id="map" aria-hidden="true"></canvas>
+        <p id="counts"></p><button id="pause"></button>
+      </div>
+      <div class="glass">
+        <div class="row"><h3>Computers</h3><button id="invite">+ Invite</button></div>
+        <div id="requests"></div><div id="devices"></div>
+        <p id="issues" role="status"></p>
+      </div>
+      <div class="glass" id="starter">
+        <small>FIRST MODEL</small><h3 id="starterName"></h3>
+        <p>Check memory and storage before downloading. This reads the model header from Hugging Face.</p>
+        <button id="preview">Check fit</button>
+      </div>
+    </aside>
+    <article class="glass chat">
+      <div class="row"><h2>Chat</h2><button id="new">New chat</button></div>
+      <select aria-label="Chat model" id="model"></select>
+      <p class="note" id="recommend"></p>
+      <div id="thread" tabindex="0" aria-label="Conversation"><p id="empty"></p></div>
+      <form id="send"><textarea id="message" rows="2" aria-label="Message" placeholder="Message your network…"></textarea>
+        <button class="primary" id="submit">Send ↑</button><button type="button" id="stop" hidden>Stop</button></form>
+      <div class="note">The computer answering can read this conversation. Closing Studio clears it.</div>
+    </article>
+  </section>
+</main>
+<dialog id="panel" aria-labelledby="heading"><h2 id="heading"></h2><p id="detail"></p>
+  <strong id="digits"></strong><div id="actions"></div></dialog>
+</body></html>

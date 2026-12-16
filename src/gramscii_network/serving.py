@@ -198,10 +198,7 @@ class Serving:
         declares for it, which its owner saw when it paired, never the name it gives of itself; a name two devices of
         the manifest share names neither."""
         agent = self.agent
-        entry = agent.manifest.get(device)
-        names = [admitted.name for admitted in agent.manifest.admitted]
-        name = entry.name if entry is not None and names.count(entry.name) == 1 else None
-        return agent.settings.asks(device, name)
+        return agent.settings.asks(device, agent.manifest.unique_name(device))
 
     def _pace(self, model: catalogue.Model, state: dict) -> int:
         """How fast a device writes the model, in steps that double (speed.py)."""

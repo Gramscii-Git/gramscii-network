@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.10.2** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.10.3** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -23,6 +23,7 @@ web app that a computer of the network serves ([Phones](#phones)).
 - [Security](#security)
 - [The manifest](#the-manifest)
 - [Phones](#phones)
+- [Studio](#studio)
 - [Install](#install)
 - [Quick start](#quick-start)
 - [Commands](#commands)
@@ -382,6 +383,41 @@ compiled to WebAssembly. Nothing is installed from a store. In a network with a 
   with a server or hand over a network key.
 - **A new network key.** When a network without a server gets a new key, phones stay admitted and install nothing.
 
+## Studio
+
+[Download Studio for Apple Silicon](https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.3/Gramscii-Network-0.10.3-macOS-arm64.zip)
+or [get the Linux launcher](https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.3/Gramscii-Network-0.10.3-Linux.tar.gz).
+The interface is in English. On macOS unpack the ZIP and open Gramscii Network. The app has an ad hoc signature,
+without Apple notarization. Gatekeeper may block it. On Linux extract the archive and run
+`Gramscii-Network.sh` from its folder in a graphical session with a browser and systemd user services.
+
+The first launch needs internet access. It prepares uv, Python and the packaged version of Gramscii Network under
+`~/.local/share/gramscii-network/studio/<version>`. An existing command-line installation can open the same window
+in a browser with `gramscii-network studio`. Both use the current device folder. The agent runs independently of
+the window and stays up when it closes. Let any active requests finish before confirming a service restart.
+
+1. **Create network** names a network without a server. **Join a network** looks for an invitation or asks a
+   computer on the same local network to let this one in. Both set up llama-server and start the user service.
+   A computer that already belongs to a network opens its dashboard or offers to set up its service.
+2. **Invite** a trusted computer. A guest can use and share models. An administrator also receives the network
+   key and can admit and revoke devices. On a network with a server, the server keeps the key. Compare the six
+   digits on both screens. Refuse a mismatch. A name alone proves nothing about who is asking.
+3. On an empty catalogue, **Check fit** reads the header of Qwen3 0.6B Q8_0 and asks the running planner where
+   it fits. Check the estimated memory, file size and computers before adding it. The network follows its existing
+   download settings. Use the [commands](#commands) to manage other models.
+4. **Chat** lists ready chat candidates, local first and then those on permitted lenders, by increasing estimated
+   memory in each group. Models explicitly configured for embeddings or reranking are excluded. The gateway picks
+   the answering device. Messages stream into the window and are kept in memory for the conversation. The answering
+   computer sees the messages. An interrupted response is marked incomplete and excluded from subsequent turns.
+5. **Pause sharing** stops this computer taking new work from other devices. Work already accepted finishes.
+   The marker `sharing.paused` in the device folder persists through restarts. Resume removes it without changing
+   the lending policy or model placement. The Mac menu shows the network counts and offers the same switch.
+   Closing the Mac window keeps the menu available. Quit Studio ends the interface.
+
+Studio binds a temporary port on IPv4 loopback. A one-use secret in the launch URL fragment authorizes one
+same-origin WebSocket. Closing the tab ends that session. Open Studio again for another one. Keep the launch URL
+private. Only the local computer can manage its service from this window. The [phone app](#phones) is separate.
+
 ## Install
 
 On each computer, macOS on Apple Silicon or Linux, one line in a terminal:
@@ -418,7 +454,7 @@ cannot or when the help does not list the options it starts llama-server with.
 By hand, the package alone:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.2/gramscii_network-0.10.2-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.3/gramscii_network-0.10.3-py3-none-any.whl
 gramscii-network setup                              # or the commands of the quick start
 ```
 
@@ -490,6 +526,7 @@ gramscii-network service remove
 
 | Command | What it does |
 |---|---|
+| `studio` | Opens [Studio](#studio) in the system browser. |
 | `setup` | Finds llama-server or installs it, brings this computer into the network on the wifi or makes one, and runs it as a service ([Install](#install)). |
 | `admit [name] [--guest]` | Lets in a computer that asks to join: an invitation for it alone, and the six digits to compare ([Joining](#joining)). |
 | `create [name] [--server]` | Creates a network on this device; with `--server`, this device is its server. |
@@ -678,7 +715,7 @@ order of the exchanges.
 
 - **Models on phones.** A phone uses the network's models and reports what it could hold, but runs none.
 - **Models split over several files.**
-- **Windows.**
+- **Running a node on Windows.** The desktop launchers target Apple Silicon and Linux.
 - **A file counted once for every model that needs it.** Two models that share a file, as a model and the one
   that drafts with it, share it on the disk, but the plan counts it for each.
 - **Prompts kept across a model's restart.** A model that leaves memory after 5 idle minutes loses the prompts its
@@ -806,11 +843,23 @@ slot answered at once with its whole context, a model larger than the budget nev
 by an agent that died stopped, and an answer measured and, cut off midway, ending with an error. It runs only with
 `GRAMSCII_REAL_GGUF` set, and before every release.
 
+`tests/test_studio.py` checks the browser origin, single-use secret and shutdown, pause and resume with the
+running agent, model selection under name restrictions, confirmation before editing the catalogue, explicit
+consent and a guest comparing real digits before accepting or declining an invitation.
+
+Build the desktop archives on an Apple Silicon Mac with `desktop/build.sh dist` after `uv build`.
+Under `desktop/`, `main.swift` owns the macOS window, menu and child process, `Localizable.strings` holds
+its text and `Gramscii-Network.sh` opens the Linux browser session. Both use the packaged `install.sh`.
+
 The code, one file for each job, under `src/gramscii_network/`:
 
 | File | Job |
 |---|---|
 | `cli/` | the commands: `network.py` for the network and its devices, `models.py` for the models, `agents.py` for the settings `connect` prints, `service.py` for running as a service, `setup.py` for what the installer runs |
+| `studio/__init__.py` | the private window session and its lifetime |
+| `studio/workspace.py` | hardware, checks, placement, pairing decisions and streamed chat |
+| `studio/index.html`, `studio/studio.css`, `studio/studio.js` | the local interface, network map and interactions |
+| `studio/en.json`, `studio/settings.json` | interface text, refresh interval and starter model |
 | `agent.py` | the program every device runs: its state, the rounds that read the network, when it downloads |
 | `keeping.py` | the model files a device keeps: downloads, the server's copies for members, what it deletes and when |
 | `door.py` | the peer door, and which devices it answers |

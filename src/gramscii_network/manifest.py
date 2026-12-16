@@ -84,6 +84,13 @@ class Manifest:
     def get(self, device: str) -> Entry | None:
         return next((entry for entry in self.entries if entry.device == device), None)
 
+    def unique_name(self, device: str) -> str | None:
+        """Only an unambiguous admitted name can grant access by name."""
+        entry = self.get(device)
+        if entry and self.admits(device) and sum(item.name == entry.name for item in self.admitted) == 1:
+            return entry.name
+        return None
+
     def admits(self, device: str, certificate: str | None = None) -> bool:
         """Whether `device` is admitted, and when the fingerprint of the certificate it shows is given, whether
         that is the certificate it declared."""

@@ -15,6 +15,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="gramscii-network", description=__doc__)
     parser.add_argument("--version", action="version", version=f"gramscii-network {__version__}")
     commands = parser.add_subparsers(required=True)
+    from ..studio import launch
+
+    command = commands.add_parser("studio", help="open the private desktop interface on this computer")
+    command.add_argument("--native", action="store_true", help=argparse.SUPPRESS)
+    command.set_defaults(run=lambda a: asyncio.run(launch(a.native)))
     command = commands.add_parser(
         "setup", help="install llama-server if missing, join the network on the wifi or make one, run as a service"
     )

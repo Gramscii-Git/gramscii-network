@@ -107,7 +107,7 @@ class Agent:
     def lending(self) -> bool:
         """Whether this device takes new requests from the network now. Requests it took always finish; a
         "when-free" device takes none while its owner keeps the processor or the accelerator busy."""
-        if self.settings.lend == "never":
+        if self.settings.lend == "never" or (self.me.root / "sharing.paused").exists():
             return False
         return self.settings.lend == "always" or self.free
 

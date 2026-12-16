@@ -56,7 +56,7 @@ async def _enter(root: Path) -> None:
     print(f"Network {me.network!r} made on this computer: other computers join it by running the installer.")
 
 
-def _verify(network: dict, me: identity.Identity) -> None:
+def local_device(network: dict, me: identity.Identity) -> dict:
     """The gateway puts its own state first. A peer can never certify this installation."""
     if not isinstance(network, dict) or not isinstance(devices := network.get("devices"), list) or not devices:
         raise SystemExit("Invalid /network response: missing local device.")
@@ -66,6 +66,11 @@ def _verify(network: dict, me: identity.Identity) -> None:
         raise SystemExit(f"Invalid local device state at /network: {error}") from error
     if local["device"] != me.device or local["network"] != me.network_id or network.get("network") != me.network:
         raise SystemExit(f"Wrong gateway at /network for device {me.device}. Check gateway_port in {me.root}.")
+    return local
+
+
+def _verify(network: dict, me: identity.Identity) -> None:
+    local = local_device(network, me)
     if local["version"] != __version__:
         raise SystemExit(
             f"Running version {local['version']!r} differs from installed version {__version__!r}. "

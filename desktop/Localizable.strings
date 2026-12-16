@@ -1,0 +1,10 @@
+"open" = "Open Gramscii Network";
+"quit" = "Quit Studio";
+"edit" = "Edit";
+"copy" = "Copy";
+"cut" = "Cut";
+"paste" = "Paste";
+"all" = "Select All";
+"loading" = "Preparing Gramscii Network… First launch needs an internet connection.";
+"failure" = "Studio could not start";
+"privacy" = "Gramscii Network discovers computers on your private network to share models.";

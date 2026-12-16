@@ -107,7 +107,7 @@ WITHOUT_SERVER = (
 ANSWERS = "Every device of the network reads the requests it answers: let in only devices you trust with them."
 
 
-async def invite(guest: bool = False, knock: str | None = None, knocker: str | None = None) -> None:
+async def invite(guest: bool = False, knock: str | None = None, knocker: str | None = None, *, dialog=None) -> None:
     """Opens an invitation for one device: for any that runs `join` within its window, or, given a knock, for the
     computer that knocked, which joins it by itself."""
     root = identity.home()
@@ -124,6 +124,8 @@ async def invite(guest: bool = False, knock: str | None = None, knocker: str | N
     )
 
     async def confirm(digits: str, request: dict) -> bool:
+        if dialog is not None:
+            return await dialog.confirm(digits, request["name"], request["kind"], knocker)
         print(f"\nThe {request['kind']} {request['name']!r} asks to join and shows a code.")
         if knocker is not None:
             print(f"Confirm only if the code shows on the screen of {knocker!r}: another computer may have answered.")
@@ -159,8 +161,12 @@ async def invite(guest: bool = False, knock: str | None = None, knocker: str | N
         )
     try:
         paired = await asyncio.wait_for(invitation.done, pairing.WINDOW)
+        if dialog is not None and not paired:
+            raise ValueError("Pairing declined. No device joined.")
         print("Device paired." if paired else "Pairing refused: no device was added.")
     except TimeoutError:
+        if dialog is not None:
+            raise ValueError("Invitation expired. No device joined.") from None
         print("The invitation expired: no device was added.")
     finally:
         (root / phones.INVITATION).unlink(missing_ok=True)
@@ -168,7 +174,7 @@ async def invite(guest: bool = False, knock: str | None = None, knocker: str | N
         await runner.cleanup()
 
 
-async def admit(named: str | None, guest: bool = False) -> None:
+async def admit(named: str | None, guest: bool = False, *, dialog=None) -> None:
     """Lets in a computer that asks to join, as `setup` or `join` make it ask: an invitation for it alone, which it
     takes by itself, then the same six digits to compare as `invite`."""
     root = identity.home()
@@ -188,6 +194,8 @@ async def admit(named: str | None, guest: bool = False) -> None:
         )
     choice = 0
     if len(knocks) > 1:
+        if dialog is not None:
+            raise ValueError("More than one device has this name. Open a separate invitation and compare codes.")
         for number, (_, name) in enumerate(knocks, 1):
             print(f"  {number}. {name}")
         answer = (await asyncio.to_thread(input, "Which one? ")).strip()
@@ -195,7 +203,7 @@ async def admit(named: str | None, guest: bool = False) -> None:
             raise SystemExit(f"Choose one of the numbers from 1 to {len(knocks)}: no device was added.")
         choice = int(answer) - 1
     knock, name = knocks[choice]
-    await invite(guest, knock, name)
+    await invite(guest, knock, name, dialog=dialog)
 
 
 KNOCKING = 1800  # seconds a computer asks to join before it gives up
@@ -216,7 +224,7 @@ async def _answered(knock: str) -> tuple[str, int]:
     raise SystemExit(f"No device let this computer in within {KNOCKING // 60} minutes: nothing was joined.")
 
 
-async def join(address: str | None, wait: bool = True) -> None:
+async def join(address: str | None, wait: bool = True, *, dialog=None) -> None:
     root = identity.home()
     if (root / "identity.json").exists():
         raise SystemExit(f"This device already belongs to a network ({root}).")
@@ -252,7 +260,11 @@ async def join(address: str | None, wait: bool = True) -> None:
             properties = {key.decode(): (value or b"").decode() for key, value in info.properties.items()}
             print(f"  {number}. {properties.get('network_name', '?')} on {properties.get('name', '?')}")
         choice = 0
-        if len(found) > 1:
+        if len(found) > 1 and dialog is not None:
+            choice = await dialog.choose(
+                [knocker({b"name": item.properties.get(b"network_name")}) for _, item in found]
+            )
+        elif len(found) > 1:
             answer = (await asyncio.to_thread(input, "Which one? ")).strip()
             if not answer.isdigit() or not 1 <= int(answer) <= len(found):
                 raise SystemExit(f"Choose one of the numbers from 1 to {len(found)}: nothing was joined.")
@@ -266,13 +278,20 @@ async def join(address: str | None, wait: bool = True) -> None:
 
     def show(digits: str) -> None:
         shown.append(digits)
+        if dialog is not None:
+            dialog.display(digits)
+            return
         print(f"\nCode: {digits}\nCheck that the other device shows the same code and confirm there.")
 
     bundle = await pairing.join(f"http://{host}:{port}", request, show)
     # Both sides compare: anyone on the wifi can open an invitation, and one answering this computer's knock, under a
     # network's name it chose, would take this computer into its own network otherwise.
-    answer = await asyncio.to_thread(input, f"Did the device letting this one in show the code {shown[-1]}? [y/N] ")
-    if answer.strip().lower() not in ("y", "yes"):
+    if dialog is not None:
+        accepted = await dialog.confirm(shown[-1], bundle["network"], "network", None)
+    else:
+        answer = await asyncio.to_thread(input, f"Did the device letting this one in show the code {shown[-1]}? [y/N] ")
+        accepted = answer.strip().lower() in ("y", "yes")
+    if not accepted:
         raise SystemExit("Not joined: this computer is in no network. Join again, comparing the codes.")
     me = identity.join(root, bundle, key)
     manifest.receive(root, bundle["manifest"])
