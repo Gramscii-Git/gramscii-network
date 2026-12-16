@@ -1110,3 +1110,148 @@ async def test_a_revocation_without_a_server_that_stopped_halfway_is_finished(tm
     finally:
         await a.close()
         await b.close()
+
+
+async def test_a_model_every_device_starts_keeping_at_once_leaves_the_hub_once(mesh, fake_hub):
+    a, b, tiny = mesh
+    for node in (a, b, a):  # each hears the other, and both plan alike
+        await node.agent._mesh_round()
+    seed = a.agent.plan.seeds["tiny"]
+    assert b.agent.plan.seeds["tiny"] == seed and tiny.name in a.agent.share() and tiny.name in b.agent.share()
+    first, then = (a, b) if a.me.device == seed else (b, a)
+    for node in (a, b):
+        node.agent.steady = agent.STEADY
+    assert then.agent.wanted() is None  # it waits for the seed rather than fetching the file from the hub too
+    assert first.agent.wanted() == tiny
+    await first.agent.keeper.download(tiny)
+    await then.agent._mesh_round()
+    assert then.agent.wanted() == tiny
+    await then.agent.keeper.download(tiny)
+    assert then.files.complete(tiny) and fake_hub == [tiny.file]  # once, from the hub; then from the seed
+
+
+async def test_a_device_stops_waiting_for_a_seed_whose_download_failed_or_that_does_not_lend_its_file(mesh, fake_hub):
+    a, b, tiny = mesh
+    for node in (a, b, a):
+        await node.agent._mesh_round()
+    first, then = (a, b) if a.me.device == a.agent.plan.seeds["tiny"] else (b, a)
+    then.agent.steady = agent.STEADY
+    first.agent.keeper.waiting["tiny"] = time.monotonic() + 600  # the seed's download failed: no network, say
+    await then.agent._mesh_round()
+    assert then.agent.wanted() == tiny
+    del first.agent.keeper.waiting["tiny"]
+    await first.agent.keeper.download(tiny)
+    first.agent.settings = replace(first.agent.settings, lend="never")  # it holds the file and gives it to no one
+    await then.agent._mesh_round()
+    assert then.agent.wanted() == tiny
+
+
+async def test_a_device_says_what_it_downloads_and_how_far_it_got(mesh, fake_hub):
+    a, b, tiny = mesh
+    a.agent.keeper.current = tiny
+    a.files.partial(tiny.weights).write_bytes(b"x" * 100)
+    await b.agent._mesh_round()
+    state = next(peer.state for peer in b.agent.peers.values())
+    assert state["fetching"] == {"tiny": 100} and state["stalled"] == []
+    with pytest.raises(ValueError, match="downloads"):
+        peers.checked({**state, "fetching": {"tiny": -1}})
+
+
+async def test_a_streamed_answer_cut_off_midway_ends_with_an_error_the_app_sees(mesh):
+    a, _, tiny = mesh
+    await a.agent.keeper.download(tiny)
+    async with ClientSession() as session:
+        body = {"model": "tiny", "stream": True, "messages": [{"role": "user", "content": "whole"}]}
+        url = f"http://127.0.0.1:{a.gateway.port}/v1/chat/completions"
+        async with session.post(url, json=body) as response:
+            whole = await response.text()
+        body["messages"][0]["content"] = "die midway"
+        async with session.post(url, json=body) as response:
+            cut = await response.text()
+    assert whole.endswith("data: [DONE]\n\n") and "error" not in whole
+    assert '"half"' in cut and cut.endswith(serving.CUT.decode())
+    assert "[DONE]" not in cut
+
+
+async def test_a_device_whose_network_got_a_new_key_without_it_says_so(mesh, monkeypatch):
+    a, b, _ = mesh
+    a.agent.elsewhere("someone else")  # a device of another network: nothing to say
+    assert a.agent.left_out_since is None
+    a.agent.elsewhere(b.me.device)  # Mac B, of this network, announces another key
+    assert not a.agent.left_out()  # not yet: the new key may be on its way
+    a.agent.left_out_since -= agent.LEFT_OUT
+    assert a.agent.left_out()
+    async with ClientSession() as session:
+        async with session.get(f"http://127.0.0.1:{a.gateway.port}/network") as response:
+            assert (await response.json())["left_out"] is True
+
+
+async def test_a_revoked_device_is_not_listed_as_unreachable(mesh):
+    a, b, _ = mesh
+    url = f"http://127.0.0.1:{a.gateway.port}/network"
+    async with ClientSession() as session:
+        a.agent.peers[b.me.device].state = None  # it stopped answering
+        async with session.get(url) as response:
+            assert (await response.json())["unreachable"] == [b.me.device]
+        manifest.revoke(a.me, b.me.device)
+        a.agent.reread_manifest()
+        async with session.get(url) as response:
+            assert (await response.json())["unreachable"] == []  # left out on purpose, not lost
+
+
+async def test_a_guest_uses_and_lends_models_without_the_network_s_key_and_keeps_its_place_through_a_new_key(
+    tmp_path, fake_hub
+):
+    tiny = await tiny_model("tiny", "tiny-Q4_K_M.gguf")
+    first = created(tmp_path / "a", "home")
+    guest = paired(tmp_path / "g", first, None, "Guest", guest=True)
+    gone = paired(tmp_path / "c", first, None)
+    assert not guest.invites and guest.role == "mesh" and not (guest.root / "network.key").exists()
+    assert manifest.load(first.root).get(guest.device).kind == "guest"
+    for me in (first, guest):
+        catalogue.save(me.root, catalogue.Catalogue(()).put(tiny))
+    a, g = await Node(first, "Mac A").start(), await Node(guest, "Guest").start()
+    try:
+        a.agent.seen(guest.device, Seen(guest.device, ("127.0.0.1",), g.port))
+        g.agent.seen(first.device, Seen(first.device, ("127.0.0.1",), a.port))
+        await g.agent.keeper.download(tiny)
+        await a.agent._mesh_round()
+        status, device, _ = await a.ask("tiny")
+        assert status == 200 and device == "Guest"  # the guest lends like any computer
+        seen = {guest.device: Seen(guest.device, ("127.0.0.1",), g.port)}
+        async with ClientSession() as session:
+            took, _ = await peers.rekey(first, session, {gone.device}, [guest.device], seen)
+        assert took == [guest.device]
+        assert (guest.root / "network.pem").read_bytes() == (first.root / "network.pem").read_bytes()
+        assert not (guest.root / "network.key").exists()  # a new certificate, and still no key
+        await g.agent.rekeyed()
+        await a.agent.rekeyed()
+        await a.agent._mesh_round()
+        status, device, _ = await a.ask("tiny")
+        assert status == 200 and device == "Guest"
+    finally:
+        await a.close()
+        await g.close()
+
+
+async def test_a_device_sends_its_requests_only_to_the_devices_its_settings_name(mesh, fake_hub):
+    a, b, tiny = mesh
+    await b.agent.keeper.download(tiny)
+    await a.agent._mesh_round()
+    a.agent.settings = replace(a.agent.settings, ask_only=("Mac C",))
+    status, _, answer = await a.ask("tiny")
+    assert status == 404 or status == 503, answer  # Mac B holds it, but this device does not send it there
+    a.agent.settings = replace(a.agent.settings, ask_only=("Mac B",))
+    status, device, _ = await a.ask("tiny")
+    assert status == 200 and device == "Mac B"
+    a.agent.settings = replace(a.agent.settings, ask_only=(b.me.device,))  # by id too
+    assert (await a.ask("tiny"))[0] == 200
+
+
+async def test_devices_that_share_a_name_are_told_apart_by_their_ids(mesh):
+    a, b, _ = mesh
+    await a.agent._mesh_round()
+    assert a.agent.serving._names() == {a.me.device: "Mac A", b.me.device: "Mac B"}
+    a.agent.machine = replace(a.agent.machine, name="Mac B")  # two computers of the same model, named alike
+    named = a.agent.serving._names()
+    assert named == {a.me.device: f"Mac B [{a.me.device[:6]}]", b.me.device: f"Mac B [{b.me.device[:6]}]"}

@@ -9,6 +9,7 @@ through the peer door, which hands them to `lend`. The gateway also says what th
 catalogue, for `add --plan` and `remove --plan`."""
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -24,8 +25,9 @@ from . import catalogue, identity
 from .backend import CONNECT, Busy, Failed, Full
 from .ledger import Ledger, Tokens
 from .peers import Peer
-from .placement import RANK, plan
+from .placement import plan
 from .reports import Once, contained
+from .speed import pace, step
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -52,6 +54,12 @@ AFFINITY = "X-Session-Affinity"  # the header in which an app may name a convers
 DEVICE = web.RequestKey("device", str)  # the admitted device a request through the peer door comes from
 NEAR = 3  # seconds to reach another device at one of its addresses: on the same network it answers well within them
 SHUNNED = 30  # seconds a device that could not be reached is asked after every other one
+FASTER = 2  # steps that double a device is faster than this one by, to be asked before this one (speed.py)
+# The event that ends a streamed answer cut off once it began, as the OpenAI format streams an error.
+CUT = (
+    b'data: {"error": {"message": "the answer was cut off: the device answering stopped before its end",'
+    b' "type": "server_error", "code": "answer_cut"}}\n\n'
+)
 
 
 class Declined(Exception):
@@ -162,6 +170,13 @@ class Serving:
             if response is None or not response.prepared:
                 raise Unanswered(str(failure) or type(failure).__name__) from None
             self.cut.warn(f"the answer of {answered_by} was cut off: {failure!r}", None)
+            if response.content_type == "text/event-stream":
+                # The app learns the answer is not whole: clients of the OpenAI format raise an error on this event,
+                # where a stream that only stops would pass for a whole answer. The blank line first ends the event the
+                # cut left half sent.
+                with contextlib.suppress(ConnectionError, RuntimeError):
+                    await response.write(b"\n\n" + CUT)
+                    await response.write_eof()
             return response
 
     async def _serve_here(
@@ -173,20 +188,35 @@ class Serving:
         url = await agent.servers.acquire(model, queue)
         try:
             tail = request.match_info["tail"]
-            return await self._relay(request, f"{url}/v1/{tail}", body, agent.machine.name, tokens)
+            response = await self._relay(request, f"{url}/v1/{tail}", body, agent.machine.name, tokens)
+            agent.speed.observe(model, tokens.pace, tokens.written)
+            return response
         finally:
             agent.servers.release(model, url)
 
+    def _pace(self, model: catalogue.Model, state: dict) -> int:
+        """How fast a device writes the model, in steps that double (speed.py)."""
+        return step(pace(model, state["speed"], state["rates"], state["accelerator"]))
+
     def _lenders(self, model: catalogue.Model) -> list[Peer]:
-        """The free devices that hold the model, best first: those that could not be reached a moment ago last."""
+        """The free devices that hold the model, best first: those that could not be reached a moment ago last, then
+        the fastest with it, then the least busy."""
         now = time.monotonic()
         peers = self.agent.peers.values()
-        lenders = [p for p in peers if p.state and p.state["lending"] and model.name in p.state["ready"]]
+        asks = self.agent.settings.asks
+        lenders = [
+            p
+            for p in peers
+            if p.state
+            and p.state["lending"]
+            and model.name in p.state["ready"]
+            and asks(p.state["device"], p.state["name"])
+        ]
         return sorted(
             lenders,
             key=lambda p: (
                 now - self.shunned.get(p.seen.device, -SHUNNED) < SHUNNED,
-                RANK[p.state["accelerator"]],
+                -self._pace(model, p.state),
                 p.state["active"],
                 p.state["device"],
             ),
@@ -195,11 +225,22 @@ class Serving:
     def _holders(self, model: catalogue.Model, here: bool, last: str | None) -> list[tuple[str, Peer | None]]:
         """The devices to ask, with the peer each is (None for this device): this device when it may answer and holds
         the model, then the free devices that hold it, best first; `last`, which answered the conversation last,
-        before them all."""
-        holders: list[tuple[str, Peer | None]] = (
-            [(self.agent.me.device, None)] if here and model.name in self.agent.ready() else []
-        )
-        holders += [(peer.seen.device, peer) for peer in self._lenders(model)]
+        before them all. A device FASTER steps faster than this one with the model goes before it: the request then
+        leaves this device, for an answer at least about four times as fast."""
+        agent = self.agent
+        lenders = [(peer.seen.device, peer) for peer in self._lenders(model)]
+        if not (here and model.name in agent.ready()):
+            holders = lenders
+        else:
+            mine = step(pace(model, agent.speed.figure(), agent.speed.rates(), agent.machine.accelerator))
+            now = time.monotonic()
+            faster = [
+                (device, peer)
+                for device, peer in lenders
+                if self._pace(model, peer.state) >= mine + FASTER
+                and now - self.shunned.get(device, -SHUNNED) >= SHUNNED
+            ]
+            holders = [*faster, (agent.me.device, None), *(holder for holder in lenders if holder not in faster)]
         return sorted(holders, key=lambda holder: holder[0] != last)
 
     def _resting(self, model: catalogue.Model, here: bool) -> bool:
@@ -208,9 +249,14 @@ class Serving:
         agent = self.agent
         if not here and agent.settings.lend != "never" and model.name in agent.ready():
             return True
-        peers = agent.peers.values()
+        asks = agent.settings.asks
         return any(
-            p.state and p.state["lends"] and not p.state["lending"] and model.name in p.state["ready"] for p in peers
+            p.state
+            and p.state["lends"]
+            and not p.state["lending"]
+            and model.name in p.state["ready"]
+            and asks(p.state["device"], p.state["name"])
+            for p in agent.peers.values()
         )
 
     async def _ask(
@@ -392,25 +438,33 @@ class Serving:
             }
         )
 
-    def _names(self) -> dict[str, str]:
-        """The name of every device this one knows: itself, those that answer and those away for a while."""
+    def _names(self, apart: bool = True) -> dict[str, str]:
+        """The name of every device this one knows: itself, those that answer and those away for a while. Devices
+        that share a name, as two computers of the same model may, are told apart by the start of their ids."""
         agent = self.agent
         known = [peer.state for peer in agent.peers.values() if peer.state]
-        return {agent.me.device: agent.machine.name} | {
+        names = {agent.me.device: agent.machine.name} | {
             state["device"]: state["name"] for state in [*known, *agent.away().values()]
         }
+        if not apart:
+            return names
+        shared = {name for name in names.values() if list(names.values()).count(name) > 1}
+        return {device: f"{name} [{device[:6]}]" if name in shared else name for device, name in names.items()}
 
     async def network(self, request: web.Request) -> web.Response:
         agent = self.agent
         known = [peer.state for peer in agent.peers.values() if peer.state]
         away = agent.away()
-        names = self._names()
+        names = self._names(apart=False)  # the plan's lines name each device's id beside its name already
         return web.json_response(
             {
                 "network": agent.me.network,
                 "role": agent.me.role,
                 "devices": [agent.state(), *known],
-                "unreachable": sorted(device for device, peer in agent.peers.items() if not peer.state),
+                "unreachable": sorted(
+                    device for device, peer in agent.peers.items() if not peer.state and agent.manifest.admits(device)
+                ),
+                "left_out": agent.left_out(),
                 "away": sorted(state["name"] for state in away.values()),
                 "plan": [
                     {"device": device, "name": names.get(device, "?"), "models": list(models)}
@@ -418,7 +472,7 @@ class Serving:
                 ],
                 "homeless": list(agent.plan.homeless),
                 "phones": agent.phones.online(),
-                "requests": self.ledger.export(names),
+                "requests": self.ledger.export(self._names()),
             }
         )
 

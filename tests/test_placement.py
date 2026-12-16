@@ -97,7 +97,7 @@ def test_a_model_stays_with_a_device_that_already_has_its_file():
 def test_a_device_that_does_not_download_holds_only_the_files_it_has():
     models = _models(1, 1)
     keeper = Device("keeper", "metal", 64 * GIB, 100 * GIB, ready=frozenset({"m1"}), downloads=False)
-    assert plan([keeper], models) == Plan({"keeper": ("m1",)}, ("m0",))
+    assert plan([keeper], models) == Plan({"keeper": ("m1",)}, ("m0",), {"m1": "keeper"})
     other = Device("other", "cpu", 8 * GIB, 100 * GIB)
     assert plan([keeper, other], models).holds == {"keeper": ("m1",), "other": ("m0", "m1")}
 

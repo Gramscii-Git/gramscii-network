@@ -73,8 +73,10 @@ class Announcer:
         network: str | None,
         changed: Callable[[str, Seen | None], None],
         subnets: tuple = (),
+        elsewhere: Callable[[str], None] | None = None,
     ):
         self.subnets = subnets
+        self.elsewhere = elsewhere  # told of a device announcing the same service for another network
         self.service = service
         self.device = device
         self.port = port
@@ -121,6 +123,8 @@ class Announcer:
         if info is None or info.port is None:
             return
         if self.network is not None and _text(info.properties, b"network") != self.network:
+            if self.elsewhere is not None:
+                self.elsewhere(device)
             return
         self.changed(device, Seen(device, tuple(info.parsed_addresses(IPVersion.V4Only)), info.port))
 

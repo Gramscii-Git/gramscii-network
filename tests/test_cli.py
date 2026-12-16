@@ -134,6 +134,28 @@ def test_a_setting_that_cannot_be_read_stops_the_command_and_names_it(tmp_path, 
     read = identity.settings(home)
     assert (read.idle, read.answer) == (300, 600)
     assert identity.within("192.168.1.9", read.subnets) and not identity.within("100.64.0.1", read.subnets)
+    assert read.asks("anyone", "Any Mac")  # no ask_only: every device
+    (home / "settings.toml").write_text(settings + 'ask_only = ["Mac Studio", "0aa3c157c747"]\n')
+    read = identity.settings(home)
+    assert read.asks("x", "Mac Studio") and read.asks("0aa3c157c747", "?") and not read.asks("y", "Laptop")
+    (home / "settings.toml").write_text(settings + 'ask_only = "Mac Studio"\n')
+    with pytest.raises(SystemExit, match="ask_only"):
+        identity.settings(home)
+
+
+def test_a_guest_neither_invites_nor_revokes_and_each_side_is_told_what_joining_gives(tmp_path, monkeypatch, capsys):
+    first = manifest.create(tmp_path / "a", "casa", False, "Mac A")
+    key, public = identity.device_key()
+    bundle = manifest.welcome(first, {"key": public, "name": "Laptop", "kind": "computer"}, None, guest=True)
+    identity.join(tmp_path / "g", bundle, key)
+    monkeypatch.setenv("GRAMSCII_NETWORK_HOME", str(tmp_path / "g"))
+    for command in (("invite",), ("revoke", "Mac A", "--yes")):
+        with pytest.raises(SystemExit, match="guest of the network, without its key"):
+            run(monkeypatch, *command)
+    server = manifest.create(tmp_path / "s", "office", True, "Server")
+    monkeypatch.setenv("GRAMSCII_NETWORK_HOME", str(server.root))
+    with pytest.raises(SystemExit, match="every computer joins as a guest"):
+        run(monkeypatch, "invite", "--guest")
 
 
 def test_a_member_is_told_where_the_server_is_now(tmp_path, monkeypatch, capsys):

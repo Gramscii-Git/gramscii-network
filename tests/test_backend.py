@@ -277,3 +277,60 @@ async def test_a_llama_server_being_stopped_still_counts_its_memory(tmp_path):
         await pool.acquire(embeddings)
     finally:
         await pool.close()
+
+
+def test_a_llama_server_left_by_an_agent_that_died_is_stopped_when_the_next_one_starts(tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    (tmp_path / "models").mkdir()
+    file = (tmp_path / "models").resolve() / f"{'0' * 64}.gguf"
+    other = (tmp_path / "elsewhere").resolve() / f"{'0' * 64}.gguf"
+    sleeper = f"{sys.executable} -c 'import time; time.sleep(60)' -m"
+    # Started through a shell that exits at once, as an agent that died leaves them: their parent is gone.
+    subprocess.run(["sh", "-c", f"{sleeper} {file} & {sleeper} {other} &"], check=True)
+    deadline = time.monotonic() + 5
+    while len(found := backend.orphans(tmp_path / "models")) < 1 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(found) == 1  # only the one serving this device's files
+    stranger = [p for p in psutil.process_iter(["cmdline"]) if str(other) in (p.info["cmdline"] or [])]
+    pool = servers(tmp_path, catalogue.GIB)
+    try:
+        found[0].wait(timeout=5)
+        assert backend.orphans(tmp_path / "models") == []
+        assert all(p.is_running() for p in stranger)  # another device's are not this one's to stop
+    finally:
+        for p in stranger:
+            p.kill()
+        asyncio.run(pool.close())
+
+
+async def test_a_llama_server_of_a_running_agent_is_not_taken_for_an_orphan(tmp_path):
+    pool = servers(tmp_path, catalogue.GIB)
+    try:
+        chat = model("chat")
+        pool.release(chat, await pool.acquire(chat))
+        assert backend.orphans(tmp_path / "models") == []  # its parent is this agent, a gramscii-network process
+    finally:
+        await pool.close()
+
+
+def test_an_orphan_is_found_when_the_folder_of_the_models_is_reached_through_a_link(tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    (tmp_path / "real" / "models").mkdir(parents=True)
+    (tmp_path / "home").symlink_to(tmp_path / "real")  # as /tmp is /private/tmp on a Mac
+    linked = tmp_path / "home" / "models"
+    sleeper = f"{sys.executable} -c 'import time; time.sleep(60)' -m {linked / ('0' * 64 + '.gguf')}"
+    subprocess.run(["sh", "-c", f"{sleeper} &"], check=True)
+    deadline = time.monotonic() + 5
+    while not (found := backend.orphans(linked)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    try:
+        assert len(found) == 1  # the agent names the folder as it named it when it started them
+    finally:
+        for process in found:
+            process.kill()

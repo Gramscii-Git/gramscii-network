@@ -18,7 +18,13 @@ def main() -> None:
     command.add_argument("name", nargs="?", default="home")
     command.add_argument("--server", action="store_true", help="this device is the network's server")
     command.set_defaults(run=create)
-    commands.add_parser("invite", help="let one new device join").set_defaults(run=lambda a: asyncio.run(invite()))
+    command = commands.add_parser("invite", help="let one new device join")
+    command.add_argument(
+        "--guest",
+        action="store_true",
+        help="without a server: the computer joins without the network's key, so it can neither admit nor revoke",
+    )
+    command.set_defaults(run=lambda a: asyncio.run(invite(a.guest)))
     command = commands.add_parser("join", help="join a network that invited this device")
     command.add_argument("--address", help="the invitation's address, where devices cannot find each other")
     command.set_defaults(run=lambda a: asyncio.run(join(a.address)))

@@ -30,6 +30,34 @@ GIVEN = frozenset({"-m", "--alias", "--host", "--port", "-c", "-np", "-ngl"})
 SEPARATE = "--no-kv-unified"  # each slot keeps a cache of its own, so one request cannot spend another's context
 # A Mac that answers a request stays awake until it ends: a request a device took always finishes.
 CAFFEINATE = shutil.which("caffeinate") if platform.system() == "Darwin" else None
+PARENTLESS = 1  # signal Linux sends a llama-server when the agent that started it dies: SIGHUP
+
+
+def _dies_with_parent() -> None:
+    """In a llama-server about to start, on Linux: it stops when the agent that started it dies, however it dies."""
+    import ctypes
+
+    ctypes.CDLL(None, use_errno=True).prctl(1, PARENTLESS)  # PR_SET_PDEATHSIG
+
+
+def orphans(models: Path) -> list[psutil.Process]:
+    """The llama-servers serving a file of `models` whose agent is gone, as after it was killed or the computer lost
+    power: they would hold their memory for ever. One whose parent is still a gramscii-network agent is not one."""
+    found = []
+    # The folder as the agent named it when it started them, and as it is once its links are followed.
+    roots = tuple({str(models) + os.sep, str(models.resolve()) + os.sep})
+    for process in psutil.process_iter(["cmdline", "ppid"]):
+        try:
+            args = process.info["cmdline"] or []
+            if "-m" not in args[:-1] or not args[args.index("-m") + 1].startswith(roots):
+                continue
+            parent = psutil.Process(process.info["ppid"]) if process.info["ppid"] > 1 else None
+            if parent is not None and any("gramscii" in part for part in parent.cmdline()):
+                continue
+            found.append(process)
+        except (psutil.Error, OSError):
+            continue
+    return found
 
 
 class Busy(Exception):
@@ -272,6 +300,11 @@ class Servers:
         self.owner_memory = 0  # accelerator memory the owner's programs take now, where it is apart (agent.measure)
         self.failed: dict[str, float] = {}  # model -> until when it is not started again, after it could not load
         self.awake: subprocess.Popen | None = None
+        for orphan in orphans(files.root):
+            try:
+                orphan.kill()
+            except psutil.Error:
+                pass
 
     @property
     def active(self) -> int:
@@ -417,6 +450,7 @@ class Servers:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=log,
                 stderr=log,
+                preexec_fn=_dies_with_parent if platform.system() == "Linux" else None,
             )
         try:
             meter = psutil.Process(process.pid)

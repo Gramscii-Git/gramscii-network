@@ -28,13 +28,16 @@ from .phones import Phones
 from .placement import Device, Plan, plan
 from .reports import Once
 from .serving import Serving
+from .speed import Speed
 
 log = logging.getLogger("gramscii-network")
 _unread = Once("views of the server not read")
+_left = Once("signs that this device was left out of a new network key")
 
 POLL = 5  # seconds between two rounds of reading the network
 MISSES = 3  # rounds without news after which a device counts as unreachable
 AWAY = 1800  # seconds a device that left keeps its place in the plan, so a short sleep moves no model file
+LEFT_OUT = 120  # seconds the others announce a new key before this device counts itself left out of it
 BUSY_LOAD = 70  # percent of the processor, or of the accelerator, the owner takes above which "when-free" stops lending
 FREE_LOAD = 50  # percent below which it lends again: between the two it keeps doing what it did
 # Rounds this device's share of the plan stays the same before it downloads or deletes for it, and rounds a model
@@ -62,6 +65,7 @@ class Agent:
         self.stamps = {name: self._stamp(name) for name in ("catalogue.json", "manifest.json", "network.pem")}
         self.peers: dict[str, Peer] = {}
         self.last: dict[str, tuple[dict, float]] = {}  # device -> its last state and when it gave it
+        self.left_out_since: float | None = None  # when a device of this network first announced another key
         self.load = 0.0  # processor percent the owner's programs take, this device's llama-servers left out
         self.gpu_load = 0.0  # accelerator percent, as last read while no request of the network ran here
         self.free = True  # whether the owner leaves the device free, for "when-free"
@@ -73,6 +77,7 @@ class Agent:
         self.session: ClientSession | None = None
         self.serving = Serving(self)
         self.keeper = Keeper(self)
+        self.speed = Speed(me.root)
         self.door = Door(self)
         self.phones = Phones(self)
         self.announcer: Announcer | None = None
@@ -130,6 +135,7 @@ class Agent:
             frozenset(self.ready()),
             self.settings.download,
             self.options(),
+            self.speed.figure(),
         )
 
     def state(self) -> dict:
@@ -153,6 +159,10 @@ class Agent:
             "downloads": own.downloads,
             "lending": self.lending(),
             "active": self.servers.active,
+            "fetching": self.keeper.fetching(),
+            "speed": own.speed,
+            "rates": self.speed.rates(),
+            "stalled": self.keeper.stalled(),
         }
 
     # The catalogue, the manifest and the network's key, as files other processes write too.
@@ -211,6 +221,7 @@ class Agent:
                 return
             self.stamps["network.pem"] = stamp
             self.client_ssl = self.me.context(server=False)
+            self.left_out_since = None  # the new key came: the announcements under it were this network's own
             self.reread_manifest()
             await self.door.reopen()
             if self.announcer is not None:
@@ -248,6 +259,25 @@ class Agent:
     async def _call(self, seen: Seen, method: str, path: str, **options):
         return await peers.call(self.session, self.client_ssl, seen, method, path, **options)
 
+    def elsewhere(self, device: str) -> None:
+        """A device this one's manifest admits announces the network under another key: the network got a new key
+        this device was not given, as when it was revoked, or out of reach while another was."""
+        if device != self.me.device and self.manifest.admits(device) and self.left_out_since is None:
+            self.left_out_since = time.monotonic()
+
+    def left_out(self) -> bool:
+        """Whether the devices of this network have announced another key for LEFT_OUT seconds: the time a new key
+        takes to reach a device that was not revoked has passed."""
+        since = self.left_out_since
+        if since is None or time.monotonic() - since < LEFT_OUT:
+            return False
+        _left.warn(
+            "the other devices of this network announce a new network key this device was not given: it was revoked,"
+            " or out of reach when another device was. To take part again, move its folder"
+            f" ({self.me.root}) aside and pair it anew with `gramscii-network join`."
+        )
+        return True
+
     def away(self) -> dict[str, dict]:
         """The devices that left less than AWAY seconds ago, with the last state each gave: they keep their place in
         the plan, though nothing is asked of them."""
@@ -276,6 +306,7 @@ class Agent:
                         frozenset(state["ready"]),
                         state["downloads"],
                         frozenset(state["options"]),
+                        state["speed"],
                     )
                 )
         return devices
@@ -354,6 +385,7 @@ class Agent:
             "devices": [own, *others],
             "plan": {device: list(models) for device, models in self.plan.holds.items()},
             "homeless": list(self.plan.homeless),
+            "seeds": self.plan.seeds,
             "catalogue": self.catalogue.export(),
             "manifest": self.manifest.export(),
         }
@@ -391,7 +423,14 @@ class Agent:
                     known[state["device"]] = Peer(Seen(state["device"], addresses, port), state)
             holds = {device: tuple(models) for device, models in view["plan"].items()}
             homeless = tuple(view["homeless"])
-            named = [*holds, *(name for models in holds.values() for name in models), *homeless]
+            seeds = dict(view["seeds"])
+            named = [
+                *holds,
+                *(name for models in holds.values() for name in models),
+                *homeless,
+                *seeds,
+                *seeds.values(),
+            ]
             if not all(isinstance(name, str) for name in named):
                 raise TypeError("a name in the plan")
             entries, admitted = list(view["catalogue"]), list(view["manifest"])
@@ -401,7 +440,7 @@ class Agent:
         self._keep(catalogue.imported(entries, server["device"]))
         self._take_manifest(admitted, server["device"])
         self.peers = {device: peer for device, peer in known.items() if self._admitted(device)}
-        self._take(Plan(holds, homeless))
+        self._take(Plan(holds, homeless, seeds))
 
     async def follow(self) -> None:
         """When this device's addresses change, as a laptop moves to another network: it announces itself at the new
@@ -438,6 +477,7 @@ class Agent:
             else:
                 await self._mesh_round()
             self.steady += 1  # rounds since this device's share last changed: _take sets it back to 0
+            self.left_out()
             self.keeper.prune()
             await asyncio.sleep(POLL)
 
@@ -448,11 +488,16 @@ class Agent:
         has stayed the same for STEADY rounds."""
         if not self.settings.download or self.steady < STEADY:
             return None
+        awaited, chosen = [], None
         for name in self.share():
             model = self.catalogue.get(name)
             if model and not self.files.complete(model) and time.monotonic() >= self.keeper.waiting.get(name, 0):
-                return model
-        return None
+                if self.keeper.waits_for_seed(model):
+                    awaited.append(model)
+                elif chosen is None:
+                    chosen = model
+        self.keeper.log_awaited(awaited)
+        return chosen
 
     async def fetch(self) -> None:
         """Downloads, one at a time, the models the plan gives this device. A download whose model leaves the share
@@ -494,6 +539,7 @@ class Agent:
             network,
             self.seen,
             self.settings.subnets,
+            self.elsewhere,
         )
         await self.announcer.start()
 

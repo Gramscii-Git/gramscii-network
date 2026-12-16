@@ -27,8 +27,16 @@ uvx ruff check src tests && uvx ruff format --check src tests
 cd web && cargo test             # the phone's pairing against the values the Python tests hold
 ```
 
-The stand-in llama-server has no context and no memory: a change about slots, context or loading is also tried
-against the real `llama-server` on the PATH, on a small GGUF, before release.
+The stand-in llama-server has no context, no memory and no timings: before every release, and after any change about
+slots, context, loading, answers or speed, run the suite against the real `llama-server` on the PATH:
+
+```bash
+GRAMSCII_REAL_GGUF=<a small chat GGUF, such as Qwen3.5-0.8B-Q8_0.gguf> uv run pytest -q -m real
+```
+
+A change that touches how devices find, plan, download or serve is also tried on a real network of several homes on
+one machine (`GRAMSCII_NETWORK_HOME`, ports apart in each `settings.toml`, `invite`/`join --address`, `start --log`):
+that is where the faults the tests could not see were found.
 
 ## Release
 

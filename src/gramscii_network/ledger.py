@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 _COUNTS = re.compile(
     rb'"(prompt_tokens|input_tokens|completion_tokens|output_tokens|prompt_n|cache_n|predicted_n)"\s*:\s*(\d+)'
 )
+_PACE = re.compile(rb'"predicted_per_second"\s*:\s*([0-9][0-9.eE+-]*)')  # tokens a second, in the timings
 _READ = (b"prompt_tokens", b"input_tokens")
 _WRITTEN = (b"completion_tokens", b"output_tokens")
 
@@ -32,12 +33,18 @@ class Tokens:
 
     def __init__(self) -> None:
         self._counts: dict[bytes, int] = {}
+        self.pace: float | None = None  # tokens a second llama-server wrote the answer at, from its timings
         self._carry = b""  # the end of what passed, where a count cut between two pieces begins
 
     def feed(self, chunk: bytes) -> None:
         text = self._carry + chunk
         for name, value in _COUNTS.findall(text):
             self._counts[name] = int(value)
+        for value in _PACE.findall(text):
+            try:
+                self.pace = float(value)
+            except ValueError:
+                pass
         self._carry = text[-64:]
 
     def _usage(self, names: tuple[bytes, ...]) -> int | None:

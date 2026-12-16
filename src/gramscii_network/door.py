@@ -45,7 +45,7 @@ class Door:
         if device is not None and not agent.manifest.admits(device, shown):
             agent.reread_manifest()  # an invitation on this device may have just declared it
         entry = agent.manifest.get(device) if device is not None else None
-        if entry is not None and entry.kind != "computer":
+        if entry is not None and entry.kind == "phone":
             # A phone reaches only the phone door: here it could lend, register or hand over a network key.
             self.phones.warn(
                 f"phone {entry.name} tried the door between computers, from {request.remote}: refused", device

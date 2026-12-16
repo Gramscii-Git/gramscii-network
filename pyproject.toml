@@ -1,6 +1,6 @@
 [project]
 name = "gramscii-network"
-version = "0.8.1"
+version = "0.9.0"
 description = "Devices on one private network share their local AI models"
 readme = "README.md"
 license = "MIT"
@@ -28,6 +28,7 @@ artifacts = ["src/gramscii_network/web/"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+markers = ["real: against the real llama-server and a real GGUF file, run before a release (tests/test_real.py)"]
 asyncio_default_fixture_loop_scope = "function"
 
 [dependency-groups]

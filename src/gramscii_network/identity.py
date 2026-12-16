@@ -38,6 +38,8 @@ idle_minutes = 5
 answer_seconds = 600
 # subnets: the networks this device opens its doors and announces itself on, such as ["192.168.1.0/24"];
 # leave it out to use every network it is on.
+# ask_only: the devices, by name or id, this device's apps and phones send requests to besides this device itself,
+# such as ["Mac Studio"], since the device that answers a request reads it; leave it out to use every device.
 """
 BROWSER_DAYS = 365  # how long the phone door's certificate lasts: phones accept at most 398 days
 # Where the certificate phones install may vouch for a server: private and loopback addresses only, never the internet.
@@ -81,6 +83,11 @@ class Settings:
     idle: int = 300  # seconds a model stays loaded without requests
     answer: int = 600  # seconds a request waits for the next piece of its answer
     subnets: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()  # where the doors open; () for everywhere
+    ask_only: tuple[str, ...] = ()  # the devices, by name or id, this device's requests may go to; () for all
+
+    def asks(self, device: str, name: str) -> bool:
+        """Whether this device's apps and phones may send a request to the device with this id and name."""
+        return not self.ask_only or device in self.ask_only or name in self.ask_only
 
 
 def settings(root: Path) -> Settings:
@@ -107,6 +114,9 @@ def settings(root: Path) -> Settings:
         subnets = tuple(ipaddress.ip_network(subnet, strict=False) for subnet in data.get("subnets", []))
     except (TypeError, ValueError) as wrong:
         raise SystemExit(f'{path}: subnets must be a list of networks such as "192.168.1.0/24": {wrong}') from None
+    ask_only = data.get("ask_only", [])
+    if not isinstance(ask_only, list) or not all(isinstance(name, str) and name for name in ask_only):
+        raise SystemExit(f'{path}: ask_only must be a list of device names or ids, such as ["Mac Studio"]')
     max_gb = data.get("max_memory_gb")
     return Settings(
         lend,
@@ -120,6 +130,7 @@ def settings(root: Path) -> Settings:
         int(number("idle_minutes", 5, 0.5, 24 * 60) * 60),
         int(number("answer_seconds", 600, 10, 24 * 3600)),
         subnets,
+        tuple(ask_only),
     )
 
 

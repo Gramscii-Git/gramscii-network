@@ -27,7 +27,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from . import identity
 from .reports import Once
 
-KINDS = ("computer", "phone")
+# A guest is a computer of a network without a server that holds no network key: it uses and lends models like any
+# other, and can neither admit nor revoke a device nor serve phones.
+KINDS = ("computer", "guest", "phone")
 MOMENT = "%Y-%m-%dT%H:%M:%S.%fZ"  # UTC, as entries record when a device was admitted or revoked
 
 
@@ -227,12 +229,13 @@ def create(root: Path, network: str, server: bool, name: str) -> identity.Identi
     return me
 
 
-def welcome(me: identity.Identity, request: dict, server: dict | None) -> dict:
+def welcome(me: identity.Identity, request: dict, server: dict | None, guest: bool = False) -> dict:
     """What a device that has just paired receives: its identity (identity.bundle), declared in the manifest, and
-    the manifest itself."""
+    the manifest itself. With `guest`, a computer is declared a guest, and gets no network key."""
     check_request(request)
-    bundle = me.bundle(request["key"], server, request["kind"])
-    declare(me, bundle["device"], request["name"], request["kind"], bundle["device_certificate"])
+    kind = "guest" if guest and request["kind"] == "computer" else request["kind"]
+    bundle = me.bundle(request["key"], server, kind)
+    declare(me, bundle["device"], request["name"], kind, bundle["device_certificate"])
     return bundle | {"manifest": load(me.root).export()}
 
 
@@ -253,11 +256,13 @@ def revoke(me: identity.Identity, device: str) -> Entry:
 
 def rekeyed(me: identity.Identity, gone: set[str]) -> dict[str, dict]:
     """A new network key for the devices that stay, the devices in `gone` revoked: for each computer that stays, this
-    one included, what it installs (see `install`), endorsed with the current key. Phones that stay get certificates
-    under the new key in the manifest, and no package: they never hold the network's key."""
+    one included, what it installs (see `install`), endorsed with the current key; a guest's package holds no key.
+    Phones that stay get certificates under the new key in the manifest, and no package: they never hold the
+    network's key."""
     _, current = me.authority()
     authority, key = identity.new_authority(me.network)
     entries, certificates, computers = [], {}, set()
+    kinds = {entry.device: entry.kind for entry in load(me.root).entries}
     for entry in load(me.root).entries:
         fields = asdict(entry)
         del fields["signature"]
@@ -266,7 +271,7 @@ def rekeyed(me: identity.Identity, gone: set[str]) -> dict[str, dict]:
             fields["certificate"] = certificates[entry.device] = identity.pem(
                 identity.certify(authority, key, entry.device, public)
             )
-            if entry.kind == "computer":
+            if entry.kind in ("computer", "guest"):
                 computers.add(entry.device)
         elif entry.revoked is None:
             fields["revoked"] = now()
@@ -278,7 +283,7 @@ def rekeyed(me: identity.Identity, gone: set[str]) -> dict[str, dict]:
         device: {
             "network": network_pem,
             "endorsement": endorsement,
-            "key": network_key,
+            "key": network_key if kinds[device] == "computer" else None,
             "certificate": certificates[device],
             "manifest": exported,
         }
@@ -295,11 +300,12 @@ def install(me: identity.Identity, package: dict) -> Manifest:
     except (InvalidSignature, ValueError):
         raise ValueError("the new network key is not endorsed by the current one") from None
     authority = x509.load_pem_x509_certificate(package["network"].encode())
-    network_key = serialization.load_pem_private_key(package["key"].encode(), password=None)
     certificate = x509.load_pem_x509_certificate(package["certificate"].encode())
     own = serialization.load_pem_private_key((me.root / "device.key").read_bytes(), password=None)
-    if network_key.public_key().public_numbers() != authority.public_key().public_numbers():
-        raise ValueError("the network key does not match its certificate")
+    if package["key"] is not None:  # none for a guest
+        network_key = serialization.load_pem_private_key(package["key"].encode(), password=None)
+        if network_key.public_key().public_numbers() != authority.public_key().public_numbers():
+            raise ValueError("the network key does not match its certificate")
     if certificate.public_key().public_numbers() != own.public_key().public_numbers():
         raise ValueError("the certificate is not for this device's key")
     try:
@@ -311,7 +317,8 @@ def install(me: identity.Identity, package: dict) -> Manifest:
         raise ValueError("the new manifest does not admit this device with its new certificate")
     with _locked(me.root):
         identity.store(me.root / "network.pem", package["network"].encode(), secret=False)
-        identity.store(me.root / "network.key", package["key"].encode(), secret=True)
+        if package["key"] is not None:
+            identity.store(me.root / "network.key", package["key"].encode(), secret=True)
         identity.store(me.root / "device.pem", package["certificate"].encode(), secret=False)
         _save(me.root, held)
     return held

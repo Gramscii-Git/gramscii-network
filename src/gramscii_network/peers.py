@@ -9,14 +9,14 @@ from dataclasses import dataclass, field
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
-from . import identity, manifest
+from . import identity, manifest, speed
 from .discovery import Seen
 from .placement import RANK
 from .reports import Once
 
 # The shape of what devices tell each other. A device of another protocol is neither believed nor counted on: the
 # older one is to be updated.
-PROTOCOL = 6
+PROTOCOL = 7
 FIELDS = {
     "device": str,
     "name": str,
@@ -35,6 +35,10 @@ FIELDS = {
     "downloads": bool,
     "lending": bool,
     "active": int,
+    "fetching": dict,  # the model downloading now -> the bytes of it already there
+    "stalled": list,  # the models whose download failed there and waits to be tried again
+    "speed": int,  # the memory it reads a second, in MB, measured from its answers; 0 until it answered (speed.py)
+    "rates": dict,  # each model it answered with -> the tokens a second it writes it at
 }
 _unbelieved = Once("states not believed")
 _refusals = Once("refusals by other devices")
@@ -59,6 +63,12 @@ def checked(state) -> dict:
         raise ValueError("its ready models are not names")
     if not all(isinstance(option, str) for option in state["options"]):
         raise ValueError("its llama-server options are not names")
+    if not all(isinstance(name, str) for name in state["stalled"]) or not all(
+        isinstance(name, str) and type(done) is int and done >= 0 for name, done in state["fetching"].items()
+    ):
+        raise ValueError("its downloads are not names with the bytes already there")
+    if not speed.checked(state["speed"], state["rates"]):
+        raise ValueError("its speed is not a number of MB a second with positive paces for its models")
     return state
 
 

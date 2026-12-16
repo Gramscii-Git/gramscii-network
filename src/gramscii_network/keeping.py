@@ -59,26 +59,36 @@ def _sha256s(models) -> set[str]:
 
 async def fetch(
     files: Files, weights: catalogue.Weights, session: ClientSession, places: list[Place], progress=None
-) -> bool:
-    """Downloads the file from the first of `places` that can be reached; False when none can. A place that may fail
-    gives way to the next one whatever goes wrong, a file whose sha256 is not the catalogue's included."""
+) -> str | None:
+    """Downloads the file from the first of `places` that can be reached, and says which; None when none can. A
+    place that may fail gives way to the next one whatever goes wrong, a file whose sha256 is not the catalogue's
+    included."""
     for url, options, fallible in places:
         try:
             await files.fetch(weights, session, url, progress, **options)
-            return True
+            return url
         except (ClientConnectorError, ConnectionTimeoutError):
             continue
         except (ClientError, TimeoutError, ValueError) as failure:
             if not fallible:
                 raise
             log.info("%s did not come from %s (%s): asking the next source", weights.file, url, failure)
-    return False
+    return None
+
+
+def origin(url: str) -> str:
+    """Where a file came from, as a log line says it."""
+    if url.startswith(catalogue.HUB):
+        return "Hugging Face"
+    return f"the network, {url.split('/')[2]}"
 
 
 class Keeper:
     def __init__(self, agent: "Agent"):
         self.agent = agent
         self.waiting: dict[str, float] = {}  # model name -> when its download may be tried again
+        self.current: catalogue.Model | None = None  # the model downloading now
+        self.awaited: set[str] = set()  # the models waiting for their seed, as last logged
         self.mirroring: set[str] = set()
         # sha256 of a removed model -> when this device first saw it removed, by its own clock, which runs on while it
         # sleeps or is off
@@ -133,7 +143,48 @@ class Keeper:
             log.info("deleted %s, which this device holds for nothing, for %s", weights.file, model.name)
         return hardware.disk_free(files.root) - hardware.DISK_RESERVE >= rest
 
+    def fetching(self) -> dict[str, int]:
+        """The model downloading now, with the bytes of its files already here."""
+        model = self.current
+        return {model.name: sum(self.agent.files.size(weights) for weights in model.files)} if model else {}
+
+    def stalled(self) -> list[str]:
+        """The models whose download failed here and waits to be tried again: the devices waiting for this one to
+        fetch them stop waiting."""
+        now = time.monotonic()
+        return sorted(name for name, until in self.waiting.items() if until > now)
+
+    def waits_for_seed(self, model: catalogue.Model) -> bool:
+        """Whether this device waits for the model's seed, the one device the plan has fetch it from the hub, to
+        take it then from the network: so a model a whole office starts keeping at once leaves the hub once, not
+        once for each device. It does not wait when a device that lends holds the file already, when it is the seed,
+        when the seed's download failed or the seed holds the file without lending it now, or when the seed is not
+        heard from: the plan then soon names another."""
+        agent = self.agent
+        seed = agent.plan.seeds.get(model.name)
+        if agent.me.role == "member" or seed in (None, agent.me.device):
+            return False
+        if all(self.holders(weights) for weights in model.files):
+            return False
+        state = next((p.state for p in agent.peers.values() if p.state and p.state["device"] == seed), None)
+        return state is not None and model.name not in state["stalled"] and model.name not in state["ready"]
+
+    def log_awaited(self, models: list[catalogue.Model]) -> None:
+        """Logs the models that start or stop waiting for their seed, once each time."""
+        awaited = {model.name for model in models}
+        for name in sorted(awaited - self.awaited):
+            seed = self.agent.plan.seeds.get(name, "")
+            log.info("%s waits for device %s to fetch it from Hugging Face, then comes from there", name, seed[:12])
+        self.awaited = awaited
+
     async def download(self, model: catalogue.Model) -> None:
+        self.current = model
+        try:
+            await self._download(model)
+        finally:
+            self.current = None
+
+    async def _download(self, model: catalogue.Model) -> None:
         agent = self.agent
         if not self.make_room(model):
             self.waiting[model.name] = time.monotonic() + RETRY
@@ -141,15 +192,21 @@ class Keeper:
             return
         log.info("downloading %s (%.1f GB)", model.name, model.size / 1e9)
         try:
+            came = set()
             for weights in model.files:
                 places = sources(agent.me, weights, agent.client_ssl, self.holders(weights))
-                if not await fetch(agent.files, weights, agent.session, places):
+                if agent.files.ready(weights):
+                    continue
+                url = await fetch(agent.files, weights, agent.session, places)
+                if url is not None:
+                    came.add(origin(url))
+                else:
                     self.waiting[model.name] = time.monotonic() + RETRY
                     log.warning(
                         "download of %s failed, retrying in %d minutes: no address answers", model.name, RETRY // 60
                     )
                     return
-            log.info("%s is ready", model.name)
+            log.info("%s is ready%s", model.name, f", from {' and '.join(sorted(came))}" if came else "")
         except Downloading:
             pass
         except ClientResponseError as error:

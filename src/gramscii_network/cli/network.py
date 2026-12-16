@@ -90,11 +90,28 @@ def create(args) -> None:
     )
 
 
-async def invite() -> None:
+def _keyless(me: identity.Identity, what: str) -> SystemExit:
+    """Why a device without the network's key cannot do `what`."""
+    if me.role == "member":
+        return SystemExit(f"In a network with a server, {what} on the server.")
+    return SystemExit(f"This computer is a guest of the network, without its key: {what} on a computer that holds it.")
+
+
+# What a device that joins can do and see, said before its owner is asked to let it in.
+WITHOUT_SERVER = (
+    "Without a server, a computer that joins holds the network's key: it can admit and revoke devices, and anyone who"
+    " takes it over takes the network over too. Invite it with --guest to let it use and lend models without the key."
+)
+ANSWERS = "Every device of the network reads the requests it answers: let in only devices you trust with them."
+
+
+async def invite(guest: bool = False) -> None:
     root = identity.home()
     me = identity.load(root)
     if not me.invites:
-        raise SystemExit("In a network with a server, new devices are invited from the server.")
+        raise _keyless(me, "new devices are invited")
+    if guest and me.role == "server":
+        raise SystemExit("With a server only the server holds the network's key: every computer joins as a guest.")
     settled(me)
     settings = identity.settings(root)
     name = hardware.machine_name()
@@ -104,11 +121,14 @@ async def invite() -> None:
 
     async def confirm(digits: str, request: dict) -> bool:
         print(f"\nThe {request['kind']} {request['name']!r} asks to join and shows a code.")
+        if request["kind"] == "computer" and server is None:
+            print("It joins as a guest, without the network's key." if guest else WITHOUT_SERVER)
+        print(ANSWERS)
         print(f"This device's code is: {digits}")
         answer = await asyncio.to_thread(input, "Are the two codes the same? [y/N] ")
         return answer.strip().lower() in ("y", "yes")
 
-    invitation = pairing.Invitation(lambda request: manifest.welcome(me, request, server), confirm)
+    invitation = pairing.Invitation(lambda request: manifest.welcome(me, request, server, guest), confirm)
     runner = web.AppRunner(invitation.app(), access_log=None)
     await runner.setup()
     listener = socket.socket()
@@ -176,6 +196,13 @@ async def join(address: str | None) -> None:
     manifest.receive(root, bundle["manifest"])
     kind = "with a server" if me.role == "member" else "without a server"
     print(f"This device is now in {me.network!r}, {kind}. Start it with `gramscii-network start`.")
+    if me.role == "mesh":
+        print(
+            "It holds the network's key: it can invite and revoke devices, so keep it safe."
+            if me.invites
+            else "It is a guest, without the network's key: it uses and lends models, and cannot invite or revoke."
+        )
+    print(ANSWERS)
 
 
 def server(args) -> None:
@@ -198,7 +225,7 @@ def phone(args) -> None:
     root = identity.home()
     me = identity.load(root)
     if not me.invites:
-        raise SystemExit("In a network with a server, phones join through the server: run this there.")
+        raise _keyless(me, "phones join through a computer that holds the network's key: run this")
     if not (root / "phones.pem").exists():
         raise SystemExit(
             "Start this computer first (`gramscii-network start`): it makes the certificate phones install."
@@ -268,7 +295,7 @@ async def revoke(named: str | None, yes: bool, finish: bool = False) -> None:
     root = identity.home()
     me = identity.load(root)
     if not me.invites:
-        raise SystemExit("In a network with a server, devices are revoked on the server.")
+        raise _keyless(me, "devices are revoked")
     matches = [entry for entry in settled(me).admitted if named in (entry.device, entry.name)]
     if not matches:
         raise SystemExit(f"The manifest admits no device {named!r}: `gramscii-network devices` lists them.")
@@ -339,6 +366,21 @@ def phone_capacity(report: dict) -> str:
     return ", ".join(part for part in parts if part)
 
 
+def _fetching(fetching: dict, models: tuple[catalogue.Model, ...]) -> list[str]:
+    """Each download a device reports, as how far it got."""
+    sizes = {model.name: model.size for model in models}
+    return [
+        f"{name} {done * 100 // sizes[name]}% of {gb(sizes[name])}" if sizes.get(name) else f"{name} {gb(done)}"
+        for name, done in fetching.items()
+    ]
+
+
+def _speed(device: dict) -> str:
+    """How fast a device answers, as its answers measured it."""
+    speed = device.get("speed", 0)
+    return f"reads {speed / 1000:.0f} GB/s as measured" if speed else "speed not measured yet"
+
+
 def status(args) -> None:
     root = identity.home()
     network = running(root)
@@ -363,6 +405,12 @@ def status(args) -> None:
         return
     kind = {"mesh": "without a server", "server": "this device is its server", "member": "with a server"}
     print(f"Network {network['network']!r}, {kind[network['role']]}")
+    if network.get("left_out"):
+        print(
+            "The other devices of this network announce a new network key this device was not given: it was revoked,"
+            f" or out of reach when another device was. To take part again, move {root} aside and pair it anew with"
+            " `gramscii-network join`."
+        )
     models = catalogue.load(root).models
     for device in network["devices"]:
         lending = "lends" if device["lending"] else "does not lend now"
@@ -370,8 +418,11 @@ def status(args) -> None:
         print(
             f"  {device['name']} [{device['device']}], version {device['version']}, llama-server"
             f" {device['llama']}: {device['accelerator']},"
-            f" {gb(device['memory'])} for models, {lending}, ready: {', '.join(device['ready']) or 'nothing yet'}"
+            f" {gb(device['memory'])} for models, {_speed(device)}, {lending},"
+            f" ready: {', '.join(device['ready']) or 'nothing yet'}"
             + (f"; its llama-server does not know the options of: {', '.join(unknown)}" if unknown else "")
+            + "".join(f"; downloading {line}" for line in _fetching(device.get("fetching", {}), models))
+            + (f"; download failed, tried again soon: {', '.join(device['stalled'])}" if device.get("stalled") else "")
         )
     for device in network["phones"]:
         print(f"  {device['name']} [{device['device']}], phone: {phone_capacity(device)}")

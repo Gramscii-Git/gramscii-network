@@ -6,6 +6,7 @@ import socket
 import struct
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 from aiohttp import ClientSession, web
@@ -102,6 +103,20 @@ STAND_IN = textwrap.dedent(f"""\
             self._send({{"total_slots": slots}} if self.path == "/props" else {{"status": "ok"}})
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if request.get("stream"):  # pieces of an answer; one that asks to die midway stops after the first
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                dies = "die midway" in json.dumps(request.get("messages"))
+                half = b'data: {{"choices": [{{"delta": {{"content": "half"}}}}]}}\\n\\n'
+                for piece in (half, b"data: [DONE]\\n\\n"):
+                    self.wfile.write(b"%x\\r\\n%s\\r\\n" % (len(piece), piece))
+                    self.wfile.flush()
+                    if dies:
+                        os._exit(1)
+                self.wfile.write(b"0\\r\\n\\r\\n")
+                return
             usage = {{"prompt_tokens": 7, "completion_tokens": 3}}
             answer = {{"model": alias, "path": self.path, "input": request.get("input"), "usage": usage}}
             self._send({{"weights": weights, **draft, **answer}})
@@ -195,11 +210,16 @@ class Node:
     """One device: the real agent, its doors on loopback, and the stand-in llama-server. Its downloads are on, as by
     default, but run only when a test calls them: the loop that fetches the plan's share is not started."""
 
-    def __init__(self, me: identity.Identity, name: str, lend: str = "always", download: bool = True):
+    def __init__(
+        self, me: identity.Identity, name: str, lend: str = "always", download: bool = True, real: str | None = None
+    ):
         self.me = me
         binary = me.root / "llama-server"
-        binary.write_text(STAND_IN)
-        binary.chmod(0o755)
+        if real:  # the real llama-server, for tests/test_real.py
+            binary = Path(real)
+        else:
+            binary.write_text(STAND_IN)
+            binary.chmod(0o755)
         self.settings = identity.Settings(
             lend, download, None, free_port(), free_port(), str(binary), free_port(), free_port()
         )
@@ -246,11 +266,16 @@ def created(root, network: str, server: bool = False) -> identity.Identity:
 
 
 def paired(
-    root, first: identity.Identity, server: dict | None, name: str = "Mac", kind: str = "computer"
+    root,
+    first: identity.Identity,
+    server: dict | None,
+    name: str = "Mac",
+    kind: str = "computer",
+    guest: bool = False,
 ) -> identity.Identity:
     """A device joined to `first`'s network the way pairing joins it, declared in the manifest."""
     key, public = identity.device_key()
-    bundle = manifest.welcome(first, {"key": public, "name": name, "kind": kind}, server)
+    bundle = manifest.welcome(first, {"key": public, "name": name, "kind": kind}, server, guest)
     me = identity.join(root, bundle, key)
     manifest.receive(root, bundle["manifest"])
     return me
