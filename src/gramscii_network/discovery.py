@@ -14,6 +14,9 @@ from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZerocon
 
 # A DNS-SD service name holds at most 15 characters.
 SERVICE = "_gramscii-net._tcp.local."
+# A computer in no network yet asking to join one: it says only its name, which the devices of a network show their
+# owners so one of them lets it in with `admit`. It holds no network's secret and nothing travels on it.
+KNOCK = "_gramscii-knock._tcp.local."
 
 
 def addresses(subnets: tuple = ()) -> list[str]:
@@ -160,3 +163,74 @@ async def browse(service: str, seconds: float) -> list[tuple[str, AsyncServiceIn
     finally:
         await browser.async_cancel()
         await zeroconf.async_close()
+
+
+class Knocks:
+    """Watches the computers that ask to join a network on the wifi, and reports each as it comes and goes: `changed`
+    gets its knock's id and its name, or None when it stopped asking. A name that is not 1 to 64 printable characters,
+    which a terminal or a notification could take for commands, is left aside."""
+
+    def __init__(self, changed: Callable[[str, str | None], None]):
+        self.changed = changed
+        self.zeroconf: AsyncZeroconf | None = None
+        self.browser: AsyncServiceBrowser | None = None
+        self.tasks: set[asyncio.Task] = set()
+
+    async def start(self, zeroconf: AsyncZeroconf) -> None:
+        self.zeroconf = zeroconf
+        self.browser = AsyncServiceBrowser(zeroconf.zeroconf, [KNOCK], handlers=[self._handle])
+
+    def _handle(self, zeroconf: Zeroconf, service_type: str, name: str, state_change: ServiceStateChange) -> None:
+        task = asyncio.get_running_loop().create_task(self._update(zeroconf, service_type, name, state_change))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _update(self, zeroconf: Zeroconf, service_type: str, name: str, state_change: ServiceStateChange) -> None:
+        knock = name.removesuffix(f".{service_type}")
+        if state_change is ServiceStateChange.Removed:
+            self.changed(knock, None)
+            return
+        info = await resolve(zeroconf, service_type, name)
+        said = knocker(info.properties) if info is not None else None
+        if said is not None:
+            self.changed(knock, said)
+
+    async def stop(self) -> None:
+        if self.browser:
+            await self.browser.async_cancel()
+        for task in list(self.tasks):
+            task.cancel()
+
+
+def knocker(properties: dict) -> str | None:
+    """The name a knock gives, None when it is not one a device could have."""
+    name = _text(properties, b"name")
+    return name if 0 < len(name) <= 64 and name.isprintable() else None
+
+
+class Knock:
+    """This computer asking to join a network: announced until it is let in or gives up."""
+
+    def __init__(self, knock: str, name: str):
+        self.knock = knock
+        self.name = name
+        self.zeroconf: AsyncZeroconf | None = None
+        self.info: AsyncServiceInfo | None = None
+
+    async def start(self) -> None:
+        self.zeroconf = AsyncZeroconf(ip_version=IPVersion.V4Only)
+        self.info = AsyncServiceInfo(
+            KNOCK,
+            f"{self.knock}.{KNOCK}",
+            port=9,  # nothing listens: a knock is only seen
+            properties={"name": self.name},
+            server=f"gramscii-{self.knock}.local.",
+            parsed_addresses=addresses() or ["127.0.0.1"],
+        )
+        await self.zeroconf.async_register_service(self.info)
+
+    async def stop(self) -> None:
+        if self.zeroconf:
+            if self.info:
+                await self.zeroconf.async_unregister_service(self.info)
+            await self.zeroconf.async_close()

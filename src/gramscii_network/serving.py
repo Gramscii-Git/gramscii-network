@@ -459,6 +459,7 @@ class Serving:
                     device for device, peer in agent.peers.items() if not peer.state and agent.manifest.admits(device)
                 ),
                 "left_out": agent.left_out(),
+                "knocking": sorted(agent.knocking.values()) if agent.me.invites else [],
                 "away": sorted(state["name"] for state in away.values()),
                 "plan": [
                     {"device": device, "name": names.get(device, "?"), "models": list(models)}

@@ -20,7 +20,8 @@ from aiohttp import ClientSession, web
 
 from . import __version__, catalogue, hardware, identity, manifest, peers
 from .backend import Files, Servers
-from .discovery import SERVICE, Announcer, Seen, addresses
+from .desktop import Notifier
+from .discovery import SERVICE, Announcer, Knocks, Seen, addresses
 from .door import Door
 from .keeping import Keeper
 from .peers import Peer
@@ -81,6 +82,9 @@ class Agent:
         self.door = Door(self)
         self.phones = Phones(self)
         self.announcer: Announcer | None = None
+        self.knocks: Knocks | None = None
+        self.knocking: dict[str, str] = {}  # knock id -> the name of a computer asking to join, as it says
+        self.notifier = Notifier()
         self.keys = asyncio.Lock()
         self.refused = Once("devices not admitted")
         self.spoke = Once("devices that spoke for another")
@@ -530,6 +534,21 @@ class Agent:
             finally:
                 job.cancel()
 
+    def knocked(self, knock: str, name: str | None) -> None:
+        """A computer on the wifi asks to join a network, or stopped asking. A device that can let it in, one that
+        holds the network's key, tells its owner once for each knock: anyone on the wifi can knock, so nothing else
+        follows from it, and the owner lets it in with `admit`, comparing six digits."""
+        if name is None:
+            self.knocking.pop(knock, None)
+            return
+        if knock in self.knocking:
+            return
+        self.knocking[knock] = name
+        if not self.me.invites:
+            return
+        log.info("%r asks to join a network: `gramscii-network admit` lets it into this one", name)
+        self.notifier.notify(f"{name} asks to join {self.me.network}: run `gramscii-network admit` to let it in.")
+
     # Opening and closing.
 
     async def announce(self) -> None:
@@ -548,10 +567,18 @@ class Agent:
             self.elsewhere,
         )
         await self.announcer.start()
+        if self.knocks is not None:
+            await self.knocks.stop()
+        self.knocks = None
+        if self.announcer.zeroconf is not None:
+            self.knocks = Knocks(self.knocked)
+            await self.knocks.start(self.announcer.zeroconf)
 
     async def close(self) -> None:
         for task in list(self.background):
             task.cancel()
+        if self.knocks is not None:
+            await self.knocks.stop()
         if self.announcer is not None:
             await self.announcer.stop()
         await self.door.close()

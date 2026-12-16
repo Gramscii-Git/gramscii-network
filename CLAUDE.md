@@ -9,8 +9,9 @@ README.md is the full description of the behaviour; keep it the truth.
 - **English everywhere in the repository**: code, comments, README, commit messages, release notes.
 - **The README follows every change of behaviour**, in its own plain style: what a device does, with figures where
   they were measured. Its test list (Development) names what each new test covers; its code table names every file.
-- **A version is in four places**: `pyproject.toml`, `web/Cargo.toml`, `web/Cargo.lock` (the
-  `gramscii-network-web` entry) and README.md (the version line and the install URL); `uv lock` updates `uv.lock`.
+- **A version is in five places**: `pyproject.toml`, `web/Cargo.toml`, `web/Cargo.lock` (the
+  `gramscii-network-web` entry), `install.sh` (`VERSION`) and README.md (the version line and the install URL);
+  `uv lock` updates `uv.lock`.
 - **`PROTOCOL` in `peers.py` goes up** whenever the state a device gives, a catalogue entry's rules or the plan
   change: devices of different protocols do not believe each other. Bump the minor version with it.
 - **Everything from another device is checked before use** (`peers.checked`, `catalogue.imported`,
@@ -42,5 +43,5 @@ that is where the faults the tests could not see were found.
 
 `web/build.sh` (needs `~/.rustup/toolchains/stable-aarch64-apple-darwin/bin` and `~/.cargo/bin` on the PATH), then
 `uv build`, a commit titled `Gramscii Network X.Y.Z: <what changed>`, the tag `vX.Y.Z`, push, and
-`gh release create vX.Y.Z dist/gramscii_network-X.Y.Z*` with notes in the README's style, ending with the install
-line.
+`gh release create vX.Y.Z dist/gramscii_network-X.Y.Z* install.sh` with notes in the README's style, ending with the
+install line: the installer goes with every release, since the README's one line fetches the latest release's.

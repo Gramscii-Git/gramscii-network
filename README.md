@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.9.1** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.10.0** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -310,6 +310,8 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
   key to certify, its name and its kind) before it sees the other's key. A device in the middle can therefore
   neither pick keys that make the digits match, nor change the request.
 - **The owner sees who asks.** The device that invites shows the new device's name and kind next to the digits.
+- **Both sides compare.** A computer that joins asks its owner whether the device letting it in showed the same
+  digits, and keeps nothing otherwise: anyone on the wifi can open an invitation, under any network's name.
 - **One invitation, one device.** An invitation admits one device and closes after 3 minutes, after a pairing or
   after a refusal.
 
@@ -382,23 +384,57 @@ compiled to WebAssembly. Nothing is installed from a store. In a network with a 
 
 ## Install
 
-Requirements:
-
-- macOS or Linux;
-- [uv](https://docs.astral.sh/uv/);
-- llama.cpp's `llama-server` on the `PATH`: `brew install llama.cpp` on a Mac, or a
-  [release](https://github.com/ggml-org/llama.cpp/releases) on Linux. `start` reads its version and options, and
-  stops, saying why, when it cannot or when the help does not list the options it starts llama-server with.
-
-Install the package of the latest release, which carries the phone app already built:
+On each computer, macOS on Apple Silicon or Linux, one line in a terminal:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.9.1/gramscii_network-0.9.1-py3-none-any.whl
-gramscii-network --version
+curl -LsSf https://github.com/Gramscii-Git/gramscii-network/releases/latest/download/install.sh | sh
+```
+
+The installer, `install.sh` in this repository:
+
+1. installs [uv](https://docs.astral.sh/uv/) if it is missing, and with it this release of gramscii-network, whose
+   package carries the phone app already built;
+2. runs `gramscii-network setup`, which:
+   - **finds llama.cpp's `llama-server`, or installs it:** with Homebrew on a Mac that has it, otherwise the build
+     of llama.cpp's [releases](https://github.com/ggml-org/llama.cpp/releases) for this system (Metal on a Mac,
+     CUDA with its runtime beside an NVIDIA card on Linux, the processor's otherwise), downloaded only when its
+     sha256 is the digest GitHub gives for it, unpacked under `~/.local/share/gramscii-network/llama.cpp` and named
+     by its path in `settings.toml`;
+   - **brings the computer into the network on the wifi:** it asks to join ([Joining](#joining)) and waits, up to 30
+     minutes, for a device of the network to let it in; where no network answers, it offers to make one here;
+   - **runs it as a service** of this user, at every login and again after it stops, and waits for it to answer.
+
+Run it again to update: `setup` keeps the network the computer is in. A Mac with an Intel processor installs
+llama.cpp with Homebrew first. `start` reads llama-server's version and options, and stops, saying why, when it
+cannot or when the help does not list the options it starts llama-server with.
+
+By hand, the package alone:
+
+```bash
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.0/gramscii_network-0.10.0-py3-none-any.whl
+gramscii-network setup                              # or the commands of the quick start
 ```
 
 From a copy of the code, `uv sync` installs it to run with `uv run gramscii-network`; the phone app is then built
 apart ([Development](#development)), and until it is, `start` says so and phones get an error.
+
+### Joining
+
+A computer in no network asks to join one, and a device of the network lets it in:
+
+1. **It asks.** `setup`, or `join` where no invitation is open, announces on the wifi that this computer, by its
+   name, asks to join, and waits. The announcement carries nothing else.
+2. **The network tells its owners.** Every device that can let it in, one that holds the network's key, shows a
+   notification (on a Mac, and on Linux with `notify-send`), logs it, and lists it in `status`. Anyone on the wifi
+   can ask: a device shows at most 5 notifications an hour, and nothing else follows from asking.
+3. **An owner lets it in** with `gramscii-network admit` on any of those devices, which opens an invitation for that
+   computer alone. The computer takes it by itself, and **both** screens show six digits: the owner confirms on the
+   device that admits, and the computer's owner on the computer, before it keeps anything. Someone else on the wifi
+   who answered the computer, with an invitation into a network of their own under the same name, shows other
+   digits.
+
+Where the wifi lets no announcement through, as guest networks often do, `invite` on a device of the network prints
+its address for `join --address <host:port>` on the new computer.
 
 ## Quick start
 
@@ -416,6 +452,9 @@ On each new device, on the same network:
 ```bash
 gramscii-network join                               # finds the invitation and shows the six digits
 ```
+
+Or, without opening an invitation first: `gramscii-network join` (or `setup`) on the new device, which asks to join
+and waits, then `gramscii-network admit` on a device of the network ([Joining](#joining)).
 
 Then on every device:
 
@@ -441,9 +480,11 @@ gramscii-network service remove
 
 | Command | What it does |
 |---|---|
+| `setup` | Finds llama-server or installs it, brings this computer into the network on the wifi or makes one, and runs it as a service ([Install](#install)). |
+| `admit [name] [--guest]` | Lets in a computer that asks to join: an invitation for it alone, and the six digits to compare ([Joining](#joining)). |
 | `create [name] [--server]` | Creates a network on this device; with `--server`, this device is its server. |
 | `invite [--guest]` | Opens an invitation for one new device, for 3 minutes; with `--guest`, without a server, the computer joins without the network's key. Before its owner confirms, it says what the new device will be able to do and read. |
-| `join [--address host:port]` | Joins the network that invited this device. |
+| `join [--address host:port]` | Joins the network that invited this device; where no invitation is open, asks to join and waits up to 30 minutes for `admit`. The new computer's owner confirms the six digits too. |
 | `start [--log]` | Runs this device in the network until stopped; with `--log`, writes its log to `logs/agent.log`, kept to five files of 10 MB. |
 | `service install\|remove` | Runs `start --log` as a service of this user, at every login and again after it stops: a launchd agent on a Mac, a systemd user unit on Linux. |
 | `server <addresses> [--port p]` | On a member: where the server is now, by address or host name, when announcements do not reach it. |
@@ -737,7 +778,15 @@ files with real sha256 digests. They cover:
 - devices that share a name told apart by their ids;
 - what a device says of itself never widening where requests go: `ask_only` matched against the manifest's names, a
   device that says it is fast never asked before the asking one, and a seed that never finishes not waited for beyond
-  a bound; announcements alone not telling a device it was left out; a guest's catalogue not taken.
+  a bound; announcements alone not telling a device it was left out; a guest's catalogue not taken;
+- a computer asking to join told to the owner once, only by a device that can let it in, and in `status`; a name
+  that could write to a terminal left aside; notifications bounded, their text never inside the script that shows
+  them;
+- llama-server's build chosen for each system, CUDA's with its runtime, installed only when it matches its digest and
+  only within its folder, and named by its path in the settings only where the PATH does not lead to it.
+
+Asking to join and `admit` were tried with the real CLI and multicast DNS on one Mac: the knock seen by the running
+agent and in `status`, the invitation found and taken by the knocking computer alone, the same digits on both sides.
 
 `tests/test_real.py` runs against the real llama-server and a real GGUF file, which the stand-in cannot replace: every
 slot answered at once with its whole context, a model larger than the budget never started, a real llama-server left
@@ -748,7 +797,7 @@ The code, one file for each job, under `src/gramscii_network/`:
 
 | File | Job |
 |---|---|
-| `cli/` | the commands: `network.py` for the network and its devices, `models.py` for the models, `agents.py` for the settings `connect` prints, `service.py` for running as a service |
+| `cli/` | the commands: `network.py` for the network and its devices, `models.py` for the models, `agents.py` for the settings `connect` prints, `service.py` for running as a service, `setup.py` for what the installer runs |
 | `agent.py` | the program every device runs: its state, the rounds that read the network, when it downloads |
 | `keeping.py` | the model files a device keeps: downloads, the server's copies for members, what it deletes and when |
 | `door.py` | the peer door, and which devices it answers |
@@ -760,7 +809,9 @@ The code, one file for each job, under `src/gramscii_network/`:
 | `identity.py` | the network's key, this device's certificate and settings |
 | `pairing.py` | pairing with six digits |
 | `phones.py` | the phone door: the web app, pairing for phones, sessions, reports, the certificate page |
-| `discovery.py` | announcements on the local network |
+| `discovery.py` | announcements on the local network, and computers asking to join |
+| `desktop.py` | notifications on the owner's screen, a bounded number an hour |
+| `llama.py` | llama-server found, or installed from Homebrew or llama.cpp's releases, checked by its digest |
 | `catalogue.py` | the catalogue, and the checks on entries other devices share |
 | `hub.py` | finding models on Hugging Face and pinning them |
 | `gguf.py` | the memory a model's context takes, read from its file's header |

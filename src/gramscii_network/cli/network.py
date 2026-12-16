@@ -5,7 +5,9 @@ import datetime
 import json
 import logging
 import logging.handlers
+import secrets
 import socket
+import time
 import urllib.error
 import urllib.request
 
@@ -14,7 +16,7 @@ from zeroconf import IPVersion
 
 from .. import agent, catalogue, hardware, identity, manifest, pairing, peers, phones
 from ..backend import Files, required
-from ..discovery import SERVICE, Announcer, Seen, addresses, browse
+from ..discovery import KNOCK, SERVICE, Announcer, Knock, Seen, addresses, browse, knocker
 from ..placement import Device, plan
 
 GB = 1e9
@@ -105,7 +107,9 @@ WITHOUT_SERVER = (
 ANSWERS = "Every device of the network reads the requests it answers: let in only devices you trust with them."
 
 
-async def invite(guest: bool = False) -> None:
+async def invite(guest: bool = False, knock: str | None = None, knocker: str | None = None) -> None:
+    """Opens an invitation for one device: for any that runs `join` within its window, or, given a knock, for the
+    computer that knocked, which joins it by itself."""
     root = identity.home()
     me = identity.load(root)
     if not me.invites:
@@ -121,6 +125,8 @@ async def invite(guest: bool = False) -> None:
 
     async def confirm(digits: str, request: dict) -> bool:
         print(f"\nThe {request['kind']} {request['name']!r} asks to join and shows a code.")
+        if knocker is not None:
+            print(f"Confirm only if the code shows on the screen of {knocker!r}: another computer may have answered.")
         if request["kind"] == "computer" and server is None:
             print("It joins as a guest, without the network's key." if guest else WITHOUT_SERVER)
         print(ANSWERS)
@@ -135,18 +141,22 @@ async def invite(guest: bool = False) -> None:
     listener.bind(("0.0.0.0", 0))
     port = listener.getsockname()[1]
     await web.SockSite(runner, listener).start()
-    announcer = Announcer(
-        pairing.SERVICE, me.device, port, {"name": name, "network_name": me.network}, None, lambda device, seen: None
-    )
+    properties = {"name": name, "network_name": me.network}
+    if knock is not None:
+        properties["for"] = knock  # the knock this invitation answers: that computer takes it without asking
+    announcer = Announcer(pairing.SERVICE, me.device, port, properties, None, lambda device, seen: None)
     await announcer.start()
     identity.store(root / phones.INVITATION, json.dumps({"port": port}).encode(), secret=False)
     here = (addresses() or ["<this address>"])[0]
-    print(
-        f"Invitation to {me.network!r} open for {pairing.WINDOW // 60} minutes: run `gramscii-network join` on the"
-        f" new computer. Where devices cannot find each other, run `gramscii-network join --address {here}:{port}`."
-        f" On a phone, open https://{_for_phones()}:{settings.phone_port} (`gramscii-network phone` shows the first"
-        " steps)."
-    )
+    if knock is not None:
+        print(f"Letting {knocker!r} into {me.network!r}: it takes the invitation by itself and shows a code...")
+    else:
+        print(
+            f"Invitation to {me.network!r} open for {pairing.WINDOW // 60} minutes: run `gramscii-network join` on"
+            " the new computer. Where devices cannot find each other, run"
+            f" `gramscii-network join --address {here}:{port}`. On a phone, open"
+            f" https://{_for_phones()}:{settings.phone_port} (`gramscii-network phone` shows the first steps)."
+        )
     try:
         paired = await asyncio.wait_for(invitation.done, pairing.WINDOW)
         print("Device paired." if paired else "Pairing refused: no device was added.")
@@ -158,22 +168,81 @@ async def invite(guest: bool = False) -> None:
         await runner.cleanup()
 
 
-async def join(address: str | None) -> None:
+async def admit(named: str | None, guest: bool = False) -> None:
+    """Lets in a computer that asks to join, as `setup` or `join` make it ask: an invitation for it alone, which it
+    takes by itself, then the same six digits to compare as `invite`."""
+    root = identity.home()
+    me = identity.load(root)
+    if not me.invites:
+        raise _keyless(me, "new devices are admitted")
+    print("Looking for computers that ask to join...")
+    knocks = [(name.removesuffix(f".{KNOCK}"), knocker(info.properties)) for name, info in await browse(KNOCK, 4)]
+    knocks = [(knock, name) for knock, name in knocks if name is not None]
+    if named is not None:
+        knocks = [(knock, name) for knock, name in knocks if name == named]
+    if not knocks:
+        raise SystemExit(
+            ("No computer named " + repr(named) if named else "No computer")
+            + " asks to join: run `gramscii-network setup` there, or `gramscii-network invite` here and"
+            " `gramscii-network join` there."
+        )
+    choice = 0
+    if len(knocks) > 1:
+        for number, (_, name) in enumerate(knocks, 1):
+            print(f"  {number}. {name}")
+        answer = (await asyncio.to_thread(input, "Which one? ")).strip()
+        if not answer.isdigit() or not 1 <= int(answer) <= len(knocks):
+            raise SystemExit(f"Choose one of the numbers from 1 to {len(knocks)}: no device was added.")
+        choice = int(answer) - 1
+    knock, name = knocks[choice]
+    await invite(guest, knock, name)
+
+
+KNOCKING = 1800  # seconds a computer asks to join before it gives up
+
+
+async def _answered(knock: str) -> tuple[str, int]:
+    """Waits for the invitation that answers this computer's knock, KNOCKING seconds at most; its address."""
+    deadline = time.monotonic() + KNOCKING
+    while time.monotonic() < deadline:
+        for _, info in await browse(pairing.SERVICE, 3):
+            if info.properties.get(b"for") == knock.encode():
+                return info.parsed_addresses(IPVersion.V4Only)[0], info.port
+    raise SystemExit(f"No device let this computer in within {KNOCKING // 60} minutes: nothing was joined.")
+
+
+async def join(address: str | None, wait: bool = True) -> None:
     root = identity.home()
     if (root / "identity.json").exists():
         raise SystemExit(f"This device already belongs to a network ({root}).")
+    name = hardware.machine_name()
     if address:
         host, _, port = address.rpartition(":")
         if not host or not port.isdigit():
             raise SystemExit(f"{address!r} is not an address with its port, such as 192.168.1.20:51234.")
     else:
         print("Looking for an invitation on this network...")
-        found = await browse(pairing.SERVICE, 5)
-        if not found:
+        found = [entry for entry in await browse(pairing.SERVICE, 5) if b"for" not in entry[1].properties]
+        if not found and not wait:
             raise SystemExit(
                 "No invitation found: run `gramscii-network invite` on a device of the network, or pass"
                 " the address it prints with --address."
             )
+        if not found:
+            knock = secrets.token_hex(8)
+            asking = Knock(knock, name)
+            await asking.start()
+            print(
+                f"No invitation open: {name!r} now asks to join. On a computer of the network, run"
+                " `gramscii-network admit`, which a notification there recalls; this waits for it up to"
+                f" {KNOCKING // 60} minutes. Where the wifi lets no announcement through, run"
+                " `gramscii-network invite` there and `gramscii-network join --address` here."
+            )
+            try:
+                host, port = await _answered(knock)
+            finally:
+                await asking.stop()
+            found = []
         for number, (_, info) in enumerate(found, 1):
             properties = {key.decode(): (value or b"").decode() for key, value in info.properties.items()}
             print(f"  {number}. {properties.get('network_name', '?')} on {properties.get('name', '?')}")
@@ -183,15 +252,23 @@ async def join(address: str | None) -> None:
             if not answer.isdigit() or not 1 <= int(answer) <= len(found):
                 raise SystemExit(f"Choose one of the numbers from 1 to {len(found)}: nothing was joined.")
             choice = int(answer) - 1
-        info = found[choice][1]
-        host, port = info.parsed_addresses(IPVersion.V4Only)[0], info.port
+        if found:
+            info = found[choice][1]
+            host, port = info.parsed_addresses(IPVersion.V4Only)[0], info.port
     key, public = identity.device_key()
-    request = {"key": public, "name": hardware.machine_name(), "kind": "computer"}
-    bundle = await pairing.join(
-        f"http://{host}:{port}",
-        request,
-        lambda digits: print(f"\nCode: {digits}\nCheck that the other device shows the same code and confirm there."),
-    )
+    request = {"key": public, "name": name, "kind": "computer"}
+    shown: list[str] = []
+
+    def show(digits: str) -> None:
+        shown.append(digits)
+        print(f"\nCode: {digits}\nCheck that the other device shows the same code and confirm there.")
+
+    bundle = await pairing.join(f"http://{host}:{port}", request, show)
+    # Both sides compare: anyone on the wifi can open an invitation, and one answering this computer's knock, under a
+    # network's name it chose, would take this computer into its own network otherwise.
+    answer = await asyncio.to_thread(input, f"Did the device letting this one in show the code {shown[-1]}? [y/N] ")
+    if answer.strip().lower() not in ("y", "yes"):
+        raise SystemExit("Not joined: this computer is in no network. Join again, comparing the codes.")
     me = identity.join(root, bundle, key)
     manifest.receive(root, bundle["manifest"])
     kind = "with a server" if me.role == "member" else "without a server"
@@ -410,6 +487,11 @@ def status(args) -> None:
             "The other devices of this network announce a new network key this device was not given: it was revoked,"
             f" or out of reach when another device was. To take part again, move {root} aside and pair it anew with"
             " `gramscii-network join`."
+        )
+    if network.get("knocking"):
+        print(
+            "Asking to join: " + ", ".join(network["knocking"]) + ". `gramscii-network admit` lets one in, comparing"
+            " six digits with its screen."
         )
     models = catalogue.load(root).models
     for device in network["devices"]:

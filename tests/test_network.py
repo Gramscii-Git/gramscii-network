@@ -1298,3 +1298,27 @@ async def test_a_guest_s_copy_of_the_catalogue_is_not_taken(tmp_path, fake_hub):
     finally:
         await a.close()
         await g.close()
+
+
+async def test_a_computer_that_knocks_is_told_to_the_owner_once_and_only_where_it_can_be_let_in(tmp_path, fake_hub):
+    tiny = await tiny_model("tiny", "tiny-Q4_K_M.gguf")
+    first = created(tmp_path / "a", "home")
+    guest = paired(tmp_path / "g", first, None, "Guest", guest=True)
+    for me in (first, guest):
+        catalogue.save(me.root, catalogue.Catalogue(()).put(tiny))
+    a, g = await Node(first, "Mac A").start(), await Node(guest, "Guest").start()
+    told = {node: [] for node in (a, g)}
+    for node in (a, g):
+        node.agent.notifier.notify = told[node].append
+    try:
+        for node in (a, g):
+            node.agent.knocked("k1", "Mac di Luca")
+            node.agent.knocked("k1", "Mac di Luca")  # announced again
+        assert len(told[a]) == 1 and "Mac di Luca" in told[a][0] and told[g] == []
+        assert (await a.network())["knocking"] == ["Mac di Luca"]
+        assert (await g.network())["knocking"] == []  # a guest cannot let it in
+        a.agent.knocked("k1", None)
+        assert (await a.network())["knocking"] == []
+    finally:
+        await a.close()
+        await g.close()

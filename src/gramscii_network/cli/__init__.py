@@ -6,14 +6,23 @@ import asyncio
 from .. import __version__
 from .agents import connect
 from .models import add, download, list_models, remove, search
-from .network import create, devices, invite, join, phone, revoke, server, start, status
+from .network import admit, create, devices, invite, join, phone, revoke, server, start, status
 from .service import service
+from .setup import setup
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="gramscii-network", description=__doc__)
     parser.add_argument("--version", action="version", version=f"gramscii-network {__version__}")
     commands = parser.add_subparsers(required=True)
+    command = commands.add_parser(
+        "setup", help="install llama-server if missing, join the network on the wifi or make one, run as a service"
+    )
+    command.set_defaults(run=lambda a: asyncio.run(setup(a)))
+    command = commands.add_parser("admit", help="let in a computer that asks to join, as setup makes it ask")
+    command.add_argument("name", nargs="?", help="its name, when several ask")
+    command.add_argument("--guest", action="store_true", help="without a server: it joins without the network's key")
+    command.set_defaults(run=lambda a: asyncio.run(admit(a.name, a.guest)))
     command = commands.add_parser("create", help="make a new network on this device")
     command.add_argument("name", nargs="?", default="home")
     command.add_argument("--server", action="store_true", help="this device is the network's server")
@@ -25,7 +34,9 @@ def main() -> None:
         help="without a server: the computer joins without the network's key, so it can neither admit nor revoke",
     )
     command.set_defaults(run=lambda a: asyncio.run(invite(a.guest)))
-    command = commands.add_parser("join", help="join a network that invited this device")
+    command = commands.add_parser(
+        "join", help="join a network: through an open invitation, or by asking until a device admits this one"
+    )
     command.add_argument("--address", help="the invitation's address, where devices cannot find each other")
     command.set_defaults(run=lambda a: asyncio.run(join(a.address)))
     command = commands.add_parser("start", help="run this device in the network")

@@ -248,6 +248,12 @@ class Node:
         await self.gateway.close()
         await self.agent.session.close()
 
+    async def network(self) -> dict:
+        """The running agent's view of the network, as `status` reads it."""
+        async with ClientSession() as session:
+            async with session.get(f"http://127.0.0.1:{self.gateway.port}/network") as response:
+                return await response.json()
+
     async def ask(self, model: str, messages: list | None = None, headers: dict | None = None, **fields):
         """A request of an app of this device: embeddings, or a chat with `messages` and any other `fields`."""
         path, fields = (
