@@ -3,6 +3,7 @@ that double and by the gateway to ask the fastest device first."""
 
 import json
 
+import pytest
 from conftest import Node, created, paired
 
 from gramscii_network import peers, speed
@@ -10,6 +11,7 @@ from gramscii_network.catalogue import GIB, HUB, Model
 from gramscii_network.discovery import Seen
 from gramscii_network.ledger import Tokens
 from gramscii_network.placement import Device, plan
+from gramscii_network.serving import Serving
 
 
 def model(name: str, size: int) -> Model:
@@ -34,8 +36,15 @@ def test_a_device_s_speed_is_the_middle_of_its_answers_kept_across_restarts(tmp_
     assert measured.rates() == {"chat": 50.0}
     assert measured.figure() == int(50 * chat.size / 1e6)
     assert speed.Speed(tmp_path).rates() == {"chat": 50.0}  # after a restart
-    (tmp_path / speed.KEPT).write_text("not json")
-    assert speed.Speed(tmp_path).figure() == 0
+
+
+@pytest.mark.parametrize(
+    "data", ["not json", '{"samples":{"chat":[20]},"sizes":{}}', '{"samples":{"chat":[0]},"sizes":{"chat":100}}']
+)
+def test_invalid_measurements_report_the_file_instead_of_resetting_speed(tmp_path, data):
+    (tmp_path / speed.KEPT).write_text(data)
+    with pytest.raises(ValueError, match=speed.KEPT):
+        speed.Speed(tmp_path)
 
 
 def test_a_new_model_goes_to_the_fastest_device_that_fits_it():
@@ -89,3 +98,13 @@ async def test_the_gateway_asks_the_fastest_other_device_first_and_this_device_b
     finally:
         for node in nodes:
             await node.close()
+
+
+def test_an_unmeasured_accelerator_has_no_invented_speed():
+    chat = model("chat", GIB)
+    measured = Device("measured", "cpu", 8 * GIB, 10 * GIB, speed=1)
+    unknown = Device("unknown", "cuda", 8 * GIB, 10 * GIB)
+    assert plan([unknown, measured], (chat,)).seeds == {"chat": measured.id}
+    state = {"speed": 800_000, "rates": {"another": 50.0}, "accelerator": "cuda"}
+    assert Serving._pace(chat, state) == 0
+    assert Serving._pace(chat, {**state, "rates": {"chat": 0.5}}) > 0

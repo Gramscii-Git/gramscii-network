@@ -16,7 +16,7 @@ from .reports import Once
 
 # The shape of what devices tell each other. A device of another protocol is neither believed nor counted on: the
 # older one is to be updated.
-PROTOCOL = 7
+PROTOCOL = 8
 FIELDS = {
     "device": str,
     "name": str,
@@ -36,7 +36,7 @@ FIELDS = {
     "lending": bool,
     "active": int,
     "fetching": dict,  # the model downloading now -> the bytes of it already there
-    "stalled": list,  # the models whose download failed there and waits to be tried again
+    "stalled": list,  # models with a failed download on this device
     "speed": int,  # the memory it reads a second, in MB, measured from its answers; 0 until it answered (speed.py)
     "rates": dict,  # each model it answered with -> the tokens a second it writes it at
 }

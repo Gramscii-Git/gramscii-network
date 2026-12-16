@@ -4,7 +4,7 @@ import itertools
 import sys
 from dataclasses import asdict
 
-from aiohttp import ClientSession
+from aiohttp import ClientError, ClientSession
 
 from .. import catalogue, hub, identity, keeping
 from ..backend import Downloading, Files
@@ -124,7 +124,7 @@ def _preview(root, proposed: catalogue.Catalogue, removed: str | None = None) ->
             lines.append(f"  {names.get(device, device)} {' and '.join(said)}.")
     homeless = [name for name in answer["then"]["homeless"] if name not in answer["now"]["homeless"]]
     if homeless:
-        lines.append(f"  No device could take {', '.join(homeless)}.")
+        lines.append(f"  The plan leaves unassigned {', '.join(homeless)}.")
     if removed:
         holders = sorted(names.get(device, device) for device, held in ready.items() if removed in held)
         if holders:
@@ -190,15 +190,13 @@ async def download(names: list[str]) -> None:
                     sys.stdout.write(f"\r{name}: {100 * done // total}% of {gb(total)}")
                     sys.stdout.flush()
 
-                places = keeping.sources(me, weights, me.context(server=False)) if me else [(weights.url, {}, False)]
+                places = keeping.sources(me, weights, me.context(server=False) if me else None)
                 try:
-                    if await keeping.fetch(files, weights, session, places, progress):
-                        print(f"\r{name}: ready, sha256 checked")
-                    else:
-                        print(f"{name}: no address of the server answers")
-                        break
+                    await keeping.fetch(files, weights, session, places, progress)
                 except Downloading:
-                    print(f"{name}: another process on this device is downloading it")
-                    break
+                    raise SystemExit(f"{name}: another process on this device is downloading it") from None
+                except (ClientError, OSError, ValueError) as error:
+                    raise SystemExit(f"{name}: download failed: {error}") from None
+                print(f"\r{name}: ready, sha256 checked")
     if not chosen:
         print("Nothing to download: the catalogue is empty or gives this device no model.")

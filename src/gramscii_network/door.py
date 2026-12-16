@@ -5,7 +5,6 @@ server its catalogue, its manifest and a new network key; on the server, registr
 for its members."""
 
 import logging
-import time
 from typing import TYPE_CHECKING
 
 from aiohttp import web
@@ -117,9 +116,10 @@ class Door:
                 return error(503, f"{agent.machine.name} is busy with its owner's work", "busy")
         if agent.files.ready(weights):
             return web.FileResponse(agent.files.path(weights))
-        if model.name not in agent.keeper.mirroring and time.monotonic() >= agent.keeper.waiting.get(model.name, 0):
-            agent.later(agent.keeper.mirror(model))
-        return error(503, f"the server is still fetching {model.name}", "preparing")
+        await agent.keeper.download(model)
+        if agent.files.ready(weights):
+            return web.FileResponse(agent.files.path(weights))
+        return error(503, f"server cannot supply {model.name}, check its download status", "unavailable")
 
     def app(self) -> web.Application:
         role = self.agent.me.role

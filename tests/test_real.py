@@ -7,20 +7,23 @@ Without GRAMSCII_REAL_GGUF, or without llama-server on the PATH, these tests are
 
 import asyncio
 import datetime
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import psutil
 import pytest
 from aiohttp import ClientSession, ClientTimeout
-from conftest import Node, created
+from conftest import Node, created, paired
 
 from gramscii_network import backend, catalogue, serving
 from gramscii_network.backend import Failed, Files, Servers
+from gramscii_network.discovery import Seen
 
 GGUF = os.environ.get("GRAMSCII_REAL_GGUF")
 BINARY = shutil.which("llama-server")
@@ -118,6 +121,35 @@ async def test_answers_measure_the_device_and_a_cut_answer_reaches_the_app_as_an
         assert status == 200 and streamed.endswith(serving.CUT.decode()) and "[DONE]" not in streamed
     finally:
         await node.close()
+
+
+async def test_two_agents_agree_on_the_seed_route_a_chat_and_transfer_the_real_file(tmp_path):
+    owner = created(tmp_path / "owner", "home")
+    peer = paired(tmp_path / "peer", owner, None)
+    with Path(GGUF).open("rb") as source:
+        chat_model = replace(model(slots=1), sha256=hashlib.file_digest(source, "sha256").hexdigest())
+    for me in (owner, peer):
+        catalogue.save(me.root, catalogue.Catalogue(()).put(chat_model))
+    first = await Node(owner, "Owner", real=BINARY).start()
+    try:
+        placed(first.files, chat_model)
+        second = await Node(peer, "Peer", real=BINARY).start()
+        try:
+            for node, other in ((first, second), (second, first)):
+                node.agent.seen(other.me.device, Seen(other.me.device, ("127.0.0.1",), other.port))
+                await node.agent._mesh_round()
+            assert first.agent.plan == second.agent.plan
+            assert second.agent.plan.seeds == {"chat": owner.device}
+            status, device, body = await second.ask(
+                "chat", messages=[{"role": "user", "content": "Hello"}], max_tokens=8
+            )
+            assert status == 200 and device == "Owner" and body["choices"]
+            await second.agent.keeper.download(chat_model)
+            assert second.files.complete(chat_model) and second.agent.state()["stalled"] == []
+        finally:
+            await second.close()
+    finally:
+        await first.close()
 
 
 if __name__ == "__main__":

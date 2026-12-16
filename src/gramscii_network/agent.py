@@ -498,10 +498,11 @@ class Agent:
         has stayed the same for STEADY rounds."""
         if not self.settings.download or self.steady < STEADY:
             return None
+        stalled = self.keeper.stalled()
         awaited, chosen = [], None
         for name in self.share():
             model = self.catalogue.get(name)
-            if model and not self.files.complete(model) and time.monotonic() >= self.keeper.waiting.get(name, 0):
+            if model and not self.files.complete(model) and name not in stalled:
                 if self.keeper.waits_for_seed(model):
                     awaited.append(model)
                 elif chosen is None:

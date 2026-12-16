@@ -1,13 +1,13 @@
 """A network with a server: the real server agent and two members on loopback."""
 
-import time
+import asyncio
 from dataclasses import replace
 
 import pytest
 from aiohttp import ClientSession
 from conftest import Node, created, paired, tiny_model
 
-from gramscii_network import backend, catalogue, cli, hub, identity, manifest, peers, reports
+from gramscii_network import catalogue, cli, hub, identity, manifest, peers, reports
 from gramscii_network.discovery import Seen
 
 
@@ -48,15 +48,8 @@ async def test_members_get_the_catalogue_and_the_plan_from_the_server(office):
 async def test_a_member_downloads_from_the_server_which_fetches_each_file_from_the_hub_once(office, fake_hub):
     server, (a, b), tiny = office
     await _round(server, [a, b])
-    await a.agent.keeper.download(tiny)
-    assert not a.files.ready(tiny) and a.agent.keeper.waiting["tiny"]  # the server answered "still fetching"
-    for task in list(server.agent.background):
-        await task
-    assert server.files.ready(tiny)
-    for member in (a, b):
-        member.agent.keeper.waiting.clear()
-        await member.agent.keeper.download(tiny)
-        assert member.files.ready(tiny)
+    await asyncio.gather(a.agent.keeper.download(tiny), b.agent.keeper.download(tiny))
+    assert all(node.files.ready(tiny) for node in (server, a, b))
     assert fake_hub == [tiny.file]
 
 
@@ -68,10 +61,6 @@ async def test_a_member_downloads_a_draft_model_from_the_server_as_it_downloads_
     server.agent.catalogue = server.agent.catalogue.put(drafted)
     await _round(server, [a, b])
     assert a.agent.catalogue.get("tiny") == drafted
-    await a.agent.keeper.download(drafted)  # the server answers "still fetching", and fetches both files
-    for task in list(server.agent.background):
-        await task
-    a.agent.keeper.waiting.clear()
     await a.agent.keeper.download(drafted)
     assert server.files.complete(drafted) and a.files.complete(drafted)
     assert sorted(fake_hub) == sorted([tiny.file, draft.file])
@@ -80,8 +69,7 @@ async def test_a_member_downloads_a_draft_model_from_the_server_as_it_downloads_
 async def test_requests_go_from_member_to_member(office):
     server, (a, b), tiny = office
     await _round(server, [a, b])
-    for task in [server.agent.keeper.mirror(tiny)]:
-        await task
+    await server.agent.keeper.download(tiny)
     await b.agent.keeper.download(tiny)
     await _round(server, [a, b])
     status, device, body = await a.ask("tiny")
@@ -218,29 +206,22 @@ async def test_a_member_reads_nothing_of_a_server_s_view_of_another_shape(office
     assert a.agent.peers == before and "the server's view is not read" in caplog.text
 
 
-async def test_a_member_downloads_through_the_address_of_the_server_it_reaches(office, monkeypatch):
+async def test_a_member_downloads_through_the_address_of_the_server_it_reaches(office):
     server, (a, b), tiny = office
     await _round(server, [a, b])
-    monkeypatch.setattr(backend, "CONNECT", 0.2)
     a.me.server["addresses"] = ["127.0.0.2", "127.0.0.1"]  # first a container bridge's, out of the members' reach
     a.agent.seen(server.me.device, Seen(server.me.device, (), server.port))  # an announcement that names no address
     assert a.me.server["addresses"] == ["127.0.0.2", "127.0.0.1"]
-    started = time.monotonic()
-    await a.agent.keeper.download(tiny)
-    assert time.monotonic() - started < 5  # it gave up the first address in CONNECT seconds
-    for task in list(server.agent.background):
-        await task
-    a.agent.keeper.waiting.clear()
     await a.agent.keeper.download(tiny)
     assert a.files.ready(tiny)
 
 
-async def test_the_server_waits_before_fetching_again_a_file_it_could_not_fetch(office, fake_hub):
+async def test_a_server_reports_a_failed_transfer_to_the_member_without_fetching_again(office, fake_hub):
     server, (a, b), tiny = office
     await _round(server, [a, b])
-    server.agent.keeper.waiting["tiny"] = time.monotonic() + 600  # its last fetch failed
+    server.agent.keeper.failed["tiny"] = tiny
     await a.agent.keeper.download(tiny)
-    assert not server.agent.background and fake_hub == []
+    assert a.agent.state()["stalled"] == ["tiny"] and fake_hub == []
 
 
 async def test_members_still_reach_each_other_while_the_server_does_not_answer(office):

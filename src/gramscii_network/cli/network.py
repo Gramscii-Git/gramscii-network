@@ -528,7 +528,7 @@ def status(args) -> None:
             f" ready: {', '.join(device['ready']) or 'nothing yet'}"
             + (f"; its llama-server does not know the options of: {', '.join(unknown)}" if unknown else "")
             + "".join(f"; downloading {line}" for line in _fetching(device.get("fetching", {}), models))
-            + (f"; download failed, tried again soon: {', '.join(device['stalled'])}" if device.get("stalled") else "")
+            + (f"; download failed: {', '.join(device['stalled'])}" if device.get("stalled") else "")
         )
     for device in network["phones"]:
         print(f"  {device['name']} [{device['device']}], phone: {phone_capacity(device)}")
@@ -540,10 +540,7 @@ def status(args) -> None:
     for entry in network["plan"]:
         print(f"  {entry['name']} [{entry['device']}]: {', '.join(entry['models']) or 'nothing'}")
     if network["homeless"]:
-        print(
-            "No device can take, for lack of room, with downloads off or with a llama-server that does not know their"
-            " options: " + ", ".join(network["homeless"])
-        )
+        print("Unassigned in this plan: " + ", ".join(network["homeless"]))
     _requests(network["requests"])
 
 

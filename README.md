@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.10.3** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.10.4** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -101,17 +101,19 @@ devices:
    3 rounds: just after a change of the catalogue or a start, the devices may not agree on the plan yet, and no file
    moves on a plan of the moment. A download whose model leaves the share for 3 rounds stops, and what it wrote stays
    for later. Each file is pinned to a repository revision and kept only if its sha256 matches the catalogue. Without a
-   server, a device downloads first from the devices of the network that lend now and hold the file, then from Hugging
-   Face; one that sends a wrong file or refuses gives way to the next. **A file leaves Hugging Face once:** each model
-   has a seed, the device the plan gives it to first, and only the seed fetches it from Hugging Face; the others that
-   keep it wait for the seed to hold it, downloading meanwhile the other models of their share, then take it from the
-   seed. They stop waiting when the seed's download failed, as when it has no internet, when the seed holds the file
-   without lending it now, or when the seed is not heard from, and the plan then names another; however the seed says
-   its download goes, they wait for it no longer than the file takes at 5 MB a second, 15 minutes at least. Measured on
+   server, the plan names a seed for each model that has a home. When no device lends the file, the seed fetches
+   it from Hugging Face. Other devices can download their other models meanwhile. They wait for a lending copy or a
+   new plan that makes them the seed, even when the seed reports a failure or pauses sharing. Elapsed time alone
+   never starts a second download. A device keeping a private model with no lending home can fetch it for itself.
+   When several devices lend a file, the least busy one supplies it. A refused transfer or a wrong digest stops
+   the download and appears in the log and in `status`. Only a connection failure permits trying another address
+   of the same computer. After fixing the cause, run `gramscii-network download <name>` on the affected device.
+   This explicit command uses the server for a member and Hugging Face otherwise. A successful download, a changed
+   catalogue entry or an agent restart clears the failure. Measured on
    three devices of one Mac with Qwen3.5-0.8B (0.8 GB): one download of about 5 minutes from Hugging Face, then 4
    seconds for each of the two others, where each of the three had taken 5 minutes before. The log says where each model
    came from, and `status` shows each download under way and how far it got, and each that failed. A member downloads
-   from the server at each of its addresses in turn, until one answers within 10 seconds. An interrupted download goes
+   from its server. Concurrent requests wait for the same transfer. An interrupted download goes
    on from where it stopped, and one whose source sends more than the file's size stops. A day after a device first sees
    that a model was removed from the catalogue, by its own clock, which runs on while it sleeps or is off, it deletes
    the files it wrote for it, unless the model was added back; no other file of `models/` is touched. The file of a
@@ -162,30 +164,32 @@ devices:
 The plan is a pure function of the devices' budgets and the catalogue. Every device that runs it on the same facts
 gets the same plan, which is why a network without a server needs no one in charge.
 
-1. **One home for every model.** Models are taken in catalogue order, the earliest added first. Each goes, among
-   the devices that lend, to one that already has its file, so no file travels again; among those, or else among
-   all, to the **fastest** device that fits it ([How fast a device is](#how-fast-a-device-is)), and among those
-   equally fast, to the one with the **least** free memory that still fits it, which keeps the large rooms free for
-   the large models. When going by speed would leave a model without a home that going by room alone would place,
-   the plan goes by room alone, with devices that have an accelerator before those with only a processor. That first
-   home is the model's seed, which fetches its file from Hugging Face for the others.
-2. **Copies with what is left.** Every device fills its remaining room with copies of the smallest models, so that
-   frequent small work, such as embeddings, is answered by the device that asks.
-3. **Models no device can take**, for lack of room or because the devices with room do not download, are listed
-   as such by `status`.
+1. **Assign one home before making copies.** A device must lend, have room in memory and on disk, support the
+   model's options and either hold its files or allow downloads. In catalogue order, the planner prefers a ready
+   copy, then measured speed, then the least free memory that fits. Among unmeasured devices it prefers an
+   accelerator. Device ids break ties.
+2. **Check competing placements.** If any model lacks a home, the planner also compares two arrangements that
+   group devices by accelerator availability and fit without using speed. One follows catalogue order. The other
+   starts with models that have the fewest eligible devices, then the largest memory and disk requirements.
+   The plan covering more models wins. Ties favour earlier catalogue entries, then more ready copies. This is a
+   heuristic. It does not search every possible arrangement.
+   For example, with 6 GiB and 12 GiB available, a 3.8 GiB model can go to the smaller computer so the larger
+   one can hold a 9.3 GiB model, even if it already has the small file.
+3. **Make copies with the space left.** Each computer takes the smallest models first. The first home of each
+   model is its seed. `status` lists models for which no lending home was assigned.
 
 ### How fast a device is
 
 A language model reads about all of its weights for each token it writes, so the speed of a device is the memory it
 reads a second. Each device measures it from its own answers: the tokens a second llama-server's timings give for an
 answer of at least 16 tokens, times the model's size. The figure is the middle of the last 16 answers of each model,
-kept in `speed.json` across restarts, and `status` shows it; until a device has answered, its accelerator gives a
-guess: 500 GB/s for a graphics card, 120 for Apple Silicon, 30 for a processor.
+kept in `speed.json` across restarts. `status` distinguishes a measured speed from a device with no samples.
+An invalid measurement file stops startup with the path to the file. Check its contents before restarting.
 
 - **The plan** compares devices in steps that double, so figures that wander with the load move no model file: two
   devices a step apart differ by about twice.
 - **The gateway** compares, for each model, the pace each other device measured with it, the tokens a second, and
-  where a device has not answered with it, its figure divided by the model's size. What a device says of its speed
+  ranks devices without a measurement for that model after measured ones. What a device says of its speed
   orders only the other devices: a request the asking device can answer stays there, so no device draws requests to
   itself by saying it is fast.
 - **Measured on one Mac mini** with Qwen3.5-0.8B: 82 tokens a second, 68 GB/s, the same on three devices of it. A small
@@ -225,7 +229,7 @@ Example, two devices and four models:
 | medium chat model (6 GB) | workstation, 44 GB | the laptop has no room left |
 | large chat model (27 GB) | workstation | 38 GB left there, because the small models went to the laptop |
 
-In step 2 the workstation also takes copies of the embedding and small chat models, which fit in what it has left.
+In step 3 the workstation also takes copies of the embedding and small chat models, which fit in what it has left.
 
 ## Security
 
@@ -385,8 +389,8 @@ compiled to WebAssembly. Nothing is installed from a store. In a network with a 
 
 ## Studio
 
-[Download Studio for Apple Silicon](https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.3/Gramscii-Network-0.10.3-macOS-arm64.zip)
-or [get the Linux launcher](https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.3/Gramscii-Network-0.10.3-Linux.tar.gz).
+[Download Studio for Apple Silicon](https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.4/Gramscii-Network-0.10.4-macOS-arm64.zip)
+or [get the Linux launcher](https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.4/Gramscii-Network-0.10.4-Linux.tar.gz).
 The interface is in English. On macOS unpack the ZIP and open Gramscii Network. The app has an ad hoc signature,
 without Apple notarization. Gatekeeper may block it. On Linux extract the archive and run
 `Gramscii-Network.sh` from its folder in a graphical session with a browser and systemd user services.
@@ -419,6 +423,10 @@ same-origin WebSocket. Closing the tab ends that session. Open Studio again for 
 private. Only the local computer can manage its service from this window. The [phone app](#phones) is separate.
 
 ## Install
+
+**Upgrade all computers together.** Version 0.10.4 uses protocol 8 for placement and file transfers. Computers
+on different protocols exclude one another from the plan. Let work finish and stop the agents before a coordinated
+upgrade, including the server if the network has one.
 
 On each computer, macOS on Apple Silicon or Linux, one line in a terminal:
 
@@ -454,7 +462,7 @@ cannot or when the help does not list the options it starts llama-server with.
 By hand, the package alone:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.3/gramscii_network-0.10.3-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.4/gramscii_network-0.10.4-py3-none-any.whl
 gramscii-network setup                              # or the commands of the quick start
 ```
 
@@ -688,7 +696,7 @@ certificate they declared; any other device, phones included, gets 403 `not_admi
 | `GET /manifest` | devices without a server | its copy of the manifest, for merging |
 | `POST /rekey` | devices without a server | a new network key from the device that revoked another: installed if the current network key endorsed it, its certificate is for this device's own key and the new manifest admits this device |
 | `POST /register` | the server | takes a member's state, checked as any state; answers with the devices, the plan, the catalogue and the manifest |
-| `GET /files/<sha256>` | every device | a model file: the server fetches one it lacks for its members and answers 503 meanwhile; another device gives only the files it holds, while it lends |
+| `GET /files/<sha256>` | every device | a model file: the server fetches missing files for its members and returns 503 if it cannot supply a file; another device gives only the files it holds, while it lends |
 
 **Phone door**, HTTPS on port 8472, on computers that can invite, with a certificate signed by `phones.key`.
 Every `/phone/` request but `/phone/challenge` and `/phone/session` carries `Authorization: Bearer <token>`; without a
@@ -747,7 +755,7 @@ files with real sha256 digests. They cover:
 - catalogue and manifest merging;
 - revoking a device, with a server and without one, where the new key reaches only the devices that answer;
 - the server's registration and file mirror, a member that downloads through the server's address it reaches, and a
-  server that waits before fetching again a file it could not fetch;
+  server sharing one transfer between concurrent members and reporting a failed transfer to them;
 - phones: pairing through the phone door, sessions and their refusals, challenges the computer keeps none of,
   revocation, reports and the gateway, served by their computer only while it lends, the refusal at the door between
   computers, a certificate for phones that a site on the internet cannot use, and a phone door's certificate that a
@@ -802,7 +810,7 @@ files with real sha256 digests. They cover:
   JSON;
 - a lender that could not be reached asked after the others for a while;
 - a model file downloaded from a device of the network that holds it before the hub, and a device that sends a wrong
-  file giving way to the hub;
+  file causing an observable failure with no switch to the hub, including digest checks on complete partial files;
 - lending stopped above 70% and taken up again only below 50%, and the files of removed models counted as room;
 - a revocation without a server that stopped halfway, finished;
 - members that still reach each other while the server does not answer, and a member keeping the server's new address;
@@ -813,8 +821,8 @@ files with real sha256 digests. They cover:
   different device or network, a wrong protocol and incomplete replies even when a peer matches;
 - settings that cannot be read, `server`, `service install` and `remove`, `add --slots` and a context beyond what the
   model was trained for, and `connect` warning of a context too small for coding agents;
-- a model every device starts keeping at once fetched from the hub by its seed alone, and the others ceasing to wait
-  when the seed's download failed or it does not lend its file; each download under way said with how far it got;
+- a model every device starts keeping at once fetched from the hub by its seed alone, and the others waiting through a failed or
+  paused seed until the plan changes, with progress reported for each transfer;
 - llama-servers left by an agent that died stopped when the next one starts, the folder of the models reached through
   a link included, and those of another device or of a running agent left alone;
 - a streamed answer cut off midway ending with an error the app sees;
@@ -822,13 +830,15 @@ files with real sha256 digests. They cover:
   unreachable;
 - speed: the pace read from llama-server's timings, a device's figure kept across restarts and made of the middle of
   its answers, a new model given to the fastest device that fits it without leaving another without a home, and the
-  gateway asking a device far faster than itself first;
+  gateway using measured rates for the requested model only, with invalid measurement files reported by path;
+- a large model getting the only workstation it fits despite a ready small copy there, and a model that requires
+  a particular option getting the only device that supports it within disk and download limits;
 - guests: using and lending models without the network's key, through a new key, and neither inviting nor revoking;
   `ask_only` keeping a device's requests among the devices it names;
 - devices that share a name told apart by their ids;
 - what a device says of itself never widening where requests go: `ask_only` matched against the manifest's names, a
-  device that says it is fast never asked before the asking one, and a seed that never finishes not waited for beyond
-  a bound; announcements alone not telling a device it was left out; a guest's catalogue not taken;
+  device that says it is fast never asked before the asking one, announcements alone not telling a device it was
+  left out and a guest's catalogue not taken;
 - a computer asking to join told to the owner once, only by a device that can let it in, and in `status`; a name
   that could write to a terminal left aside; notifications bounded, their text never inside the script that shows
   them;
@@ -840,7 +850,8 @@ agent and in `status`, the invitation found and taken by the knocking computer a
 
 `tests/test_real.py` runs against the real llama-server and a real GGUF file, which the stand-in cannot replace: every
 slot answered at once with its whole context, a model larger than the budget never started, a real llama-server left
-by an agent that died stopped, and an answer measured and, cut off midway, ending with an error. It runs only with
+by an agent that died stopped, and an answer measured and, cut off midway, ending with an error. Two agents also
+agree on a seed, route a chat and transfer the model over TLS. Allow disk space for a full copy. It runs only with
 `GRAMSCII_REAL_GGUF` set, and before every release.
 
 `tests/test_studio.py` checks the browser origin, single-use secret and shutdown, pause and resume with the

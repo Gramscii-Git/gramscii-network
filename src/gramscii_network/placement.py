@@ -4,7 +4,7 @@ organises itself without anyone in charge."""
 from dataclasses import dataclass, field
 
 from .catalogue import Model
-from .speed import GUESS, step
+from .speed import step
 
 # Where speed is not the measure, devices with an accelerator take models before devices that only have a processor.
 RANK = {"metal": 0, "cuda": 0, "cpu": 1}
@@ -22,10 +22,14 @@ class Device:
     options: frozenset[str] = frozenset()  # the options of a catalogue its llama-server knows
     speed: int = 0  # the memory it reads a second, in MB, as measured (speed.py); 0 until it answered
 
-    @property
-    def step(self) -> int:
-        """How fast it answers, in steps that double: measured, else guessed from its accelerator."""
-        return step(self.speed or GUESS[self.accelerator])
+    def accepts(self, model: Model) -> bool:
+        """Whether the device can keep the model on its own."""
+        return (
+            (self.downloads or model.name in self.ready)
+            and model.options <= self.options
+            and model.memory <= self.memory
+            and model.size <= self.disk
+        )
 
 
 @dataclass(frozen=True)
@@ -38,61 +42,64 @@ class Plan:
 
 
 def plan(devices: list[Device], models: tuple[Model, ...]) -> Plan:
-    """First every model, earliest in the catalogue first, gets one home: a lending device that already has its file,
-    so no file travels again, and among those or else among all, the fastest, and among equally fast ones the one
-    with the least room that still fits it, so the large rooms stay free for the large models. When going by speed
-    would leave a model without a home that going by room alone would place, the plan goes by room alone. Then every
-    device fills what room is left with copies of the smallest models, which keeps frequent small work on the device
-    that asks for it. A device that does not download takes only the models whose files it already has, and none
-    takes a model whose options its llama-server does not know."""
-    fast = _plan(devices, models, by_speed=True)
-    if not fast.homeless:
-        return fast
-    packed = _plan(devices, models, by_speed=False)
-    return fast if len(fast.homeless) <= len(packed.homeless) else packed
+    """Compare catalogue order with placing the most constrained models first. Cover as many models
+    as the candidate plans allow, then prefer earlier entries and reuse ready files."""
+    candidates = {model.name: [d for d in devices if d.lends and d.accepts(model)] for model in models}
 
+    def homes(order: tuple[Model, ...], *, pack: bool) -> dict[str, Device]:
+        free = {d.id: [d.memory, d.disk] for d in devices}
+        chosen = {}
+        for model in order:
+            rooms = [d for d in candidates[model.name] if _fits(free[d.id], model)]
+            if not rooms:
+                continue
+            home = min(
+                rooms,
+                key=lambda d: (
+                    model.name not in d.ready,
+                    0 if pack else -step(d.speed),
+                    RANK[d.accelerator] if pack or not d.speed else 0,
+                    free[d.id][0],
+                    d.id,
+                ),
+            )
+            chosen[model.name] = home
+            _reserve(free[home.id], model)
+        return chosen
 
-def _plan(devices: list[Device], models: tuple[Model, ...], by_speed: bool) -> Plan:
-    free = {device.id: [device.memory, device.disk] for device in devices}
-    holds: dict[str, set[str]] = {device.id: set() for device in devices}
-
-    def fits(device: Device, model: Model) -> bool:
-        if not device.downloads and model.name not in device.ready:
-            return False
-        if not model.options <= device.options:
-            return False
-        return free[device.id][0] >= model.memory and free[device.id][1] >= model.size
-
-    def put(device: Device, model: Model) -> None:
-        holds[device.id].add(model.name)
-        free[device.id][0] -= model.memory
-        free[device.id][1] -= model.size
-
-    homeless = []
-    seeds: dict[str, str] = {}
-    for model in models:
-        rooms = [device for device in devices if device.lends and fits(device, model)]
-        if not rooms:
-            homeless.append(model.name)
-            continue
-        home = min(
-            rooms,
-            key=lambda device: (
-                model.name not in device.ready,
-                -device.step if by_speed else RANK[device.accelerator],
-                free[device.id][0],
-                device.id,
-            ),
+    def score(chosen: dict[str, Device]) -> tuple:
+        return (
+            len(chosen),
+            tuple(m.name in chosen for m in models),
+            sum(name in d.ready for name, d in chosen.items()),
         )
-        put(home, model)
-        seeds[model.name] = home.id
-    for device in sorted(devices, key=lambda device: device.id):
-        for model in sorted(models, key=lambda model: (model.memory, model.name)):
-            if model.name not in holds[device.id] and fits(device, model):
-                put(device, model)
-    order = [model.name for model in models]
-    return Plan(
-        {device_id: tuple(name for name in order if name in names) for device_id, names in holds.items()},
-        tuple(homeless),
-        seeds,
-    )
+
+    selected = homes(models, pack=False)
+    if len(selected) < len(models):
+        constrained = sorted(models, key=lambda m: (len(candidates[m.name]), -m.memory, -m.size))
+        selected = max(selected, homes(models, pack=True), homes(tuple(constrained), pack=True), key=score)
+    copies = sorted(models, key=lambda m: (m.memory, m.name))
+    holds = {}
+    for device in sorted(devices, key=lambda d: d.id):
+        room = [device.memory, device.disk]
+        names = set()
+        for model in models:
+            if selected.get(model.name) == device:
+                _reserve(room, model)
+                names.add(model.name)
+        for model in copies:
+            if model.name not in names and device.accepts(model) and _fits(room, model):
+                _reserve(room, model)
+                names.add(model.name)
+        holds[device.id] = tuple(m.name for m in models if m.name in names)
+    homeless = tuple(m.name for m in models if m.name not in selected)
+    return Plan(holds, homeless, {name: device.id for name, device in selected.items()})
+
+
+def _fits(room: list[int], model: Model) -> bool:
+    return room[0] >= model.memory and room[1] >= model.size
+
+
+def _reserve(room: list[int], model: Model) -> None:
+    room[0] -= model.memory
+    room[1] -= model.size

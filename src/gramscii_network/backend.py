@@ -171,7 +171,7 @@ class Files:
             digest, done = await asyncio.to_thread(_hashed, partial)
             if done < weights.bytes:
                 headers = {"Range": f"bytes={done}-"} if done else {}
-                timeout = ClientTimeout(total=None, sock_connect=CONNECT, sock_read=120)
+                timeout = ClientTimeout(total=None)
                 async with session.get(url, headers=headers, timeout=timeout, **options) as response:
                     response.raise_for_status()
                     if response.status != 206:  # the whole file came: start again

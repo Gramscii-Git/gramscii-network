@@ -124,3 +124,25 @@ def test_a_draft_model_takes_memory_and_disk_with_its_model_and_needs_its_option
     older = Device("older", "metal", 64 * GIB, 200 * GIB, options=options - {"--spec-draft-model"})
     assert plan([tight], (drafted,)).homeless == ("drafted",)
     assert plan([roomy, older], (drafted,)).holds == {"roomy": ("drafted",), "older": ()}
+
+
+def test_a_ready_copy_on_the_workstation_leaves_room_for_the_only_model_the_laptop_cannot_run():
+    small, large = _models(3, 8)
+    laptop = Device("laptop", "cpu", 6 * GIB, 100 * GIB)
+    workstation = Device("workstation", "metal", 12 * GIB, 100 * GIB, ready=frozenset({"m0"}), speed=800_000)
+    expected = Plan({"laptop": ("m0",), "workstation": ("m1",)}, (), {"m0": "laptop", "m1": "workstation"})
+    for ready in (frozenset(), frozenset({"m0"})):
+        devices = [replace(laptop, ready=ready), workstation]
+        for models in ((small, large), (large, small)):
+            assert plan(devices, models) == plan(devices[::-1], models) == expected
+
+
+def test_a_device_with_the_only_supported_option_keeps_room_for_the_model_that_needs_it():
+    ordinary, special = _models(4, 2)
+    special = replace(special, flags=("--embedding",))
+    only = Device("only", "metal", 16 * GIB, 5 * GIB, options=special.options, ready=frozenset({"m0"}))
+    other = Device("other", "cpu", 16 * GIB, 5 * GIB)
+    result = plan([only, other], (ordinary, special))
+    assert result.homeless == () and result.seeds == {"m0": "other", "m1": "only"}
+    fixed = replace(other, downloads=False)
+    assert plan([only, fixed], (ordinary, special)).homeless == ("m1",)

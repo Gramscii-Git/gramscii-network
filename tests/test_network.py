@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import fcntl
+import hashlib
 import json
 import socket
 import ssl
@@ -33,7 +34,7 @@ from gramscii_network import (
     reports,
     serving,
 )
-from gramscii_network.backend import Busy, Full
+from gramscii_network.backend import Busy, Files, Full
 from gramscii_network.discovery import Seen
 from gramscii_network.hardware import GIB
 from gramscii_network.placement import Plan
@@ -843,7 +844,7 @@ async def test_a_device_makes_room_for_its_share_with_the_files_it_holds_for_not
         assert not a.agent.keeper.make_room(tiny) and a.files.partial(other).exists()
     await a.agent.keeper.download(tiny)  # small's file is the network's only ready copy: it stays, and tiny waits
     assert a.files.ready(small) and not a.files.partial(other).exists() and not a.files.ready(tiny)
-    assert a.agent.keeper.waiting["tiny"] > time.monotonic()
+    assert a.agent.state()["stalled"] == ["tiny"]
     b.agent.settings = replace(b.agent.settings, lend="never")
     await a.agent._mesh_round()  # Mac A learns that Mac B holds small ready, but lends nothing
     a.agent.plan = mine
@@ -856,7 +857,7 @@ async def test_a_device_makes_room_for_its_share_with_the_files_it_holds_for_not
     del a.servers.running["small"]
     a.files.partial(other).write_bytes(b"half done")
     monkeypatch.setattr(hardware, "disk_free", lambda path: free(path) + 10 * GIB * (not a.files.path(small).exists()))
-    a.agent.keeper.waiting.clear()
+    a.agent.keeper = keeping.Keeper(a.agent)
     await a.agent.keeper.download(tiny)  # the largest goes first, and is enough
     assert a.files.ready(tiny) and a.files.partial(other).exists()
     assert not a.files.path(small).exists() and not a.files.marker(small).exists()
@@ -1052,13 +1053,19 @@ async def test_a_device_downloads_a_model_from_a_device_of_the_network_that_hold
     assert a.agent.keeper.holders(tiny.weights) == ()
 
 
-async def test_a_device_that_sends_a_wrong_file_gives_way_to_the_hub(mesh, fake_hub):
+async def test_a_wrong_file_stops_the_download_without_contacting_the_hub(mesh, fake_hub, caplog):
     a, b, tiny = mesh
     await b.agent.keeper.download(tiny)
     b.files.path(tiny.weights).write_bytes(b"x" * tiny.bytes)  # its copy went bad on its disk
     await a.agent._mesh_round()
     await a.agent.keeper.download(tiny)
-    assert a.files.complete(tiny) and fake_hub == [tiny.file, tiny.file]
+    assert not a.files.complete(tiny) and fake_hub == [tiny.file]
+    assert "sha256" in caplog.text and "gramscii-network download tiny" in caplog.text
+    assert a.agent.state()["stalled"] == ["tiny"]
+    a.agent.steady = agent.STEADY
+    assert a.agent.wanted() is None
+    await a.files.fetch(tiny.weights, a.agent.session, tiny.url)
+    assert a.agent.state()["stalled"] == [] and a.files.complete(tiny)
 
 
 async def test_a_device_stops_lending_above_70_percent_and_lends_again_only_below_50(tmp_path, monkeypatch):
@@ -1130,20 +1137,25 @@ async def test_a_model_every_device_starts_keeping_at_once_leaves_the_hub_once(m
     assert then.files.complete(tiny) and fake_hub == [tiny.file]  # once, from the hub; then from the seed
 
 
-async def test_a_device_stops_waiting_for_a_seed_whose_download_failed_or_that_does_not_lend_its_file(mesh, fake_hub):
+async def test_only_a_new_plan_can_assign_an_absent_file_to_another_seed(mesh, fake_hub):
     a, b, tiny = mesh
     for node in (a, b, a):
         await node.agent._mesh_round()
     first, then = (a, b) if a.me.device == a.agent.plan.seeds["tiny"] else (b, a)
     then.agent.steady = agent.STEADY
-    first.agent.keeper.waiting["tiny"] = time.monotonic() + 600  # the seed's download failed: no network, say
+    first.agent.keeper.failed["tiny"] = tiny
     await then.agent._mesh_round()
-    assert then.agent.wanted() == tiny
-    del first.agent.keeper.waiting["tiny"]
+    assert then.agent.wanted() is None
+    await then.agent.keeper.download(tiny)
+    assert fake_hub == []
+    first.agent.keeper = keeping.Keeper(first.agent)
     await first.agent.keeper.download(tiny)
-    first.agent.settings = replace(first.agent.settings, lend="never")  # it holds the file and gives it to no one
+    (first.me.root / "sharing.paused").touch()
     await then.agent._mesh_round()
-    assert then.agent.wanted() == tiny
+    assert then.agent.wanted() is None
+    first.agent.settings = replace(first.agent.settings, lend="never")
+    await then.agent._mesh_round()
+    assert then.agent.plan.seeds["tiny"] == then.me.device and then.agent.wanted() == tiny
 
 
 async def test_a_device_says_what_it_downloads_and_how_far_it_got(mesh, fake_hub):
@@ -1255,9 +1267,7 @@ async def test_devices_that_share_a_name_are_told_apart_by_their_ids(mesh):
     assert named == {a.me.device: f"Mac B [{a.me.device[:6]}]", b.me.device: f"Mac B [{b.me.device[:6]}]"}
 
 
-async def test_what_a_device_says_of_itself_never_widens_where_requests_go_nor_leaves_it_waiting_for_ever(
-    mesh, fake_hub
-):
+async def test_what_a_device_says_of_itself_never_widens_where_requests_go(mesh, fake_hub):
     a, b, tiny = mesh
     for node in (a, b):
         await node.agent.keeper.download(tiny)
@@ -1268,13 +1278,6 @@ async def test_what_a_device_says_of_itself_never_widens_where_requests_go_nor_l
     a.agent.settings = replace(a.agent.settings, ask_only=())
     a.agent.peers[b.me.device].state.update(speed=10**9, rates={"tiny": 10**6})  # it says it is very fast
     assert a.agent.serving._holders(tiny, True, None)[0][0] == a.me.device  # this device still answers first
-    a.files.delete(tiny.weights)
-    a.agent.plan = replace(a.agent.plan, seeds={"tiny": b.me.device})
-    b_state = a.agent.peers[b.me.device].state
-    b_state.update(ready=[], stalled=[])  # a seed that says it fetches the model and never holds it
-    assert a.agent.keeper.waits_for_seed(tiny)
-    a.agent.keeper.since["tiny"] -= keeping.SEED_WAIT
-    assert not a.agent.keeper.waits_for_seed(tiny)  # waited long enough: from the hub
 
 
 async def test_announcements_alone_do_not_tell_a_device_it_was_left_out(mesh):
@@ -1322,3 +1325,30 @@ async def test_a_computer_that_knocks_is_told_to_the_owner_once_and_only_where_i
     finally:
         await a.close()
         await g.close()
+
+
+async def test_a_complete_partial_file_is_checked_against_the_selected_source_without_switching_sources(tmp_path):
+    owner = created(tmp_path / "home", "home")
+    peer = paired(tmp_path / "peer", owner, None)
+    held = Seen(peer.device, ("127.0.0.1", "127.0.0.2"), identity.settings(peer.root).peer_port)
+    content = WEIGHTS["tiny-Q4_K_M.gguf"]
+    weights = catalogue.Weights(
+        f"{catalogue.HUB}/example/tiny-GGUF/resolve/{'a' * 40}/tiny.gguf",
+        hashlib.sha256(content).hexdigest(),
+        len(content),
+        0,
+    )
+    files = Files(owner.root / "models")
+    places = keeping.sources(owner, weights, owner.context(server=False), held)
+    assert len(places) == 2 and all(
+        options["server_hostname"] == identity.hostname(peer.device) for _, options in places
+    )
+    assert all(url != weights.url for url, _ in places)
+    async with ClientSession() as session:
+        files.partial(weights).write_bytes(b"x" * weights.bytes)
+        with pytest.raises(ValueError, match="sha256"):
+            await keeping.fetch(files, weights, session, places)
+        assert not files.ready(weights) and not files.partial(weights).exists()
+        files.partial(weights).write_bytes(content)
+        await keeping.fetch(files, weights, session, places)
+        assert files.ready(weights)

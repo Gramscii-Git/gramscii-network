@@ -27,7 +27,7 @@ from .ledger import Ledger, Tokens
 from .peers import Peer
 from .placement import plan
 from .reports import Once, contained
-from .speed import pace, step
+from .speed import step
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -200,9 +200,10 @@ class Serving:
         agent = self.agent
         return agent.settings.asks(device, agent.manifest.unique_name(device))
 
-    def _pace(self, model: catalogue.Model, state: dict) -> int:
+    @staticmethod
+    def _pace(model: catalogue.Model, state: dict) -> int:
         """How fast a device writes the model, in steps that double (speed.py)."""
-        return step(pace(model, state["speed"], state["rates"], state["accelerator"]))
+        return step(state["rates"].get(model.name, 0))
 
     def _lenders(self, model: catalogue.Model) -> list[Peer]:
         """The free devices that hold the model, best first: those that could not be reached a moment ago last, then
