@@ -10,7 +10,7 @@ import time
 from argparse import Namespace
 from pathlib import Path
 
-from .. import catalogue, hardware, identity, llama, manifest
+from .. import __version__, catalogue, hardware, identity, llama, manifest, peers
 from ..discovery import SERVICE, browse
 from .network import join, running
 from .service import service
@@ -37,12 +37,12 @@ async def _networks() -> int:
     return len({info.properties.get(b"network") for _, info in await browse(SERVICE, 5)})
 
 
-async def _enter(root: Path) -> bool:
-    """Brings this computer into a network; whether it made a new one."""
+async def _enter(root: Path) -> None:
+    """Brings this computer into a network."""
     print("Looking for a network on this wifi...")
     if await _networks():
         await join(None)
-        return False
+        return
     answer = await asyncio.to_thread(
         input,
         "No network answers on this wifi. Make a new one on this computer? (no: wait for a computer of a network to"
@@ -50,18 +50,35 @@ async def _enter(root: Path) -> bool:
     )
     if answer.strip().lower() not in ("y", "yes"):
         await join(None)
-        return False
+        return
     name = (await asyncio.to_thread(input, "Its name [home]: ")).strip() or "home"
     me = manifest.create(root, name, False, hardware.machine_name())
     print(f"Network {me.network!r} made on this computer: other computers join it by running the installer.")
-    return True
 
 
-async def _started(root: Path) -> dict | None:
+def _verify(network: dict, me: identity.Identity) -> None:
+    """The gateway puts its own state first. A peer can never certify this installation."""
+    if not isinstance(network, dict) or not isinstance(devices := network.get("devices"), list) or not devices:
+        raise SystemExit("Invalid /network response: missing local device.")
+    try:
+        local = peers.checked(devices[0])
+    except ValueError as error:
+        raise SystemExit(f"Invalid local device state at /network: {error}") from error
+    if local["device"] != me.device or local["network"] != me.network_id or network.get("network") != me.network:
+        raise SystemExit(f"Wrong gateway at /network for device {me.device}. Check gateway_port in {me.root}.")
+    if local["version"] != __version__:
+        raise SystemExit(
+            f"Running version {local['version']!r} differs from installed version {__version__!r}. "
+            f"Check the service logs in {me.root / 'logs'}."
+        )
+
+
+async def _started(me: identity.Identity) -> dict | None:
     deadline = time.monotonic() + STARTING
     while time.monotonic() < deadline:
-        network = await asyncio.to_thread(running, root)
+        network = await asyncio.to_thread(running, me.root)
         if network is not None:
+            _verify(network, me)
             return network
         await asyncio.sleep(1)
     return None
@@ -73,15 +90,20 @@ async def setup(args) -> None:
     named = identity.settings(root).llama_server if (root / "settings.toml").exists() else "llama-server"
     program = await asyncio.to_thread(llama.ensure, named)
     print(f"llama-server: {program}")
-    made = False if inside else await _enter(root)
+    if not inside:
+        await _enter(root)
     point(root, program)
     service(Namespace(action="install"))
-    network = await _started(root)
+    me = identity.load(root)
+    network = await _started(me)
     if network is None:
         raise SystemExit(f"The service did not answer within {STARTING} seconds: its log is {root / 'logs'}.")
     others = len(network["devices"]) - 1
-    print(f"This computer runs in {network['network']!r}, with {others} other device{'s' * (others != 1)} seen now.")
-    if made and not catalogue.load(root).models:
+    print(
+        f"This computer runs gramscii-network {__version__} in {me.network!r},"
+        f" with {others} other device{'s' * (others != 1)} seen now."
+    )
+    if me.invites and not catalogue.load(root).models:
         print(
             "The network has no models yet: find one with `gramscii-network search <words>` and add it with"
             " `gramscii-network add <repository>`; every device then keeps its share."

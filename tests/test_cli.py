@@ -202,7 +202,11 @@ def test_service_install_writes_a_service_that_starts_again_and_finds_llama_serv
     unit = (tmp_path / ".config/systemd/user/gramscii-network.service").read_text()
     assert "ExecStart=/opt/bin/gramscii-network start --log" in unit and "Restart=on-failure" in unit
     assert any(command[:2] == ("launchctl", "bootstrap") for command in ran)
-    assert ("systemctl", "--user", "enable", "--now", "gramscii-network.service") in ran
+    assert ran[-3:] == [
+        ("systemctl", "--user", "daemon-reload"),
+        ("systemctl", "--user", "enable", "gramscii-network.service"),
+        ("systemctl", "--user", "restart", "gramscii-network.service"),
+    ]
     run(monkeypatch, "service", "remove")
     assert not (tmp_path / ".config/systemd/user/gramscii-network.service").exists()
 

@@ -103,7 +103,8 @@ def service(args) -> None:
         _run("launchctl", "bootstrap", domain, str(path))
     else:
         _run("systemctl", "--user", "daemon-reload")
-        _run("systemctl", "--user", "enable", "--now", UNIT)
+        _run("systemctl", "--user", "enable", UNIT)
+        _run("systemctl", "--user", "restart", UNIT)
     print(f"gramscii-network runs as a service of this user ({path}): started at login, and again after it stops.")
     print(f"Its log: {root / 'logs' / 'agent.log'}. Stop it for good with `gramscii-network service remove`.")
     if not mac:

@@ -6,9 +6,10 @@ import io
 import tarfile
 
 import pytest
+from conftest import Node, created, paired
 
-from gramscii_network import desktop, discovery, identity, llama
-from gramscii_network.cli.setup import point
+from gramscii_network import __version__, desktop, discovery, identity, llama
+from gramscii_network.cli.setup import _verify, point, setup
 
 RELEASES = [
     {"tag_name": "v1.2.0", "assets": [{"name": "nightly-tag.txt"}]},  # a release without builds is passed over
@@ -112,3 +113,41 @@ def test_a_knock_gives_a_name_a_device_could_have_or_nothing():
     assert discovery.knocker({b"name": b"Mac di Luca"}) == "Mac di Luca"
     for name in (b"", b"\x1b[2Jboom", b"x" * 65, None, b'-edo shell script "x"--'):
         assert discovery.knocker({b"name": name}) is None
+
+
+async def test_setup_checks_the_running_gateway_and_guides_only_catalogue_owners(tmp_path, monkeypatch, capsys):
+    import importlib
+
+    module = importlib.import_module("gramscii_network.cli.setup")
+    owner = created(tmp_path / "owner", "office")
+    guest = paired(tmp_path / "guest", owner, None, guest=True)
+    for me in (owner, guest):
+        node = await Node(me, "Laptop").start()
+        try:
+            path = me.root / "settings.toml"
+            path.write_text(f"gateway_port = {node.gateway.port}\n")
+            monkeypatch.setenv("GRAMSCII_NETWORK_HOME", str(me.root))
+            monkeypatch.setattr(module, "service", lambda args: None)
+            monkeypatch.setattr(llama, "ensure", lambda name, root=me.root: str(root / "llama-server"))
+            await setup(None)
+            out = capsys.readouterr().out
+            assert __version__ in out and "office" in out
+            assert ("gramscii-network add" in out) == me.invites
+        finally:
+            await node.close()
+
+
+def test_setup_rejects_a_stale_or_foreign_gateway_even_if_a_peer_matches(tmp_path):
+    me = created(tmp_path / "owner", "office")
+    local = Node(me, "Laptop").agent.state()
+    for changed, error in [
+        ({"version": "other"}, "Running version"),
+        ({"device": "another"}, "Wrong gateway"),
+        ({"network": "different"}, "Wrong gateway"),
+        ({"protocol": -1}, "Invalid local device"),
+    ]:
+        with pytest.raises(SystemExit, match=error):
+            _verify({"network": me.network, "devices": [local | changed, local]}, me)
+    for malformed in ({}, {"devices": []}, {"devices": [None]}):
+        with pytest.raises(SystemExit, match="Invalid"):
+            _verify(malformed, me)

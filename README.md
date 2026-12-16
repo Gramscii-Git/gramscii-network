@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.10.1** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.10.2** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -402,7 +402,14 @@ The installer, `install.sh` in this repository:
      by its path in `settings.toml`;
    - **brings the computer into the network on the wifi:** it asks to join ([Joining](#joining)) and waits, up to 30
      minutes, for a device of the network to let it in; where no network answers, it offers to make one here;
-   - **runs it as a service** of this user, at every login and again after it stops, and waits for it to answer.
+   - **installs the user service** and starts it at login. On Linux, installing the service restarts it even if
+     it is already running. A restart can interrupt a request, so let work finish before running the installer;
+   - **checks the running agent** through the local gateway. The gateway must report this computer first, on the
+     expected network, with the installed version and protocol. A different device, a stale process or an
+     incomplete state stops setup with an error. A successful setup prints the version that answered.
+
+When the local catalogue is empty and this computer can add models, setup shows how to search for and add the
+first one. This also applies when you run setup again. Use `gramscii-network status` to see which models are ready.
 
 Run it again to update: `setup` keeps the network the computer is in. A Mac with an Intel processor installs
 llama.cpp with Homebrew first. `start` reads llama-server's version and options, and stops, saying why, when it
@@ -411,7 +418,7 @@ cannot or when the help does not list the options it starts llama-server with.
 By hand, the package alone:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.1/gramscii_network-0.10.1-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.2/gramscii_network-0.10.2-py3-none-any.whl
 gramscii-network setup                              # or the commands of the quick start
 ```
 
@@ -489,7 +496,7 @@ gramscii-network service remove
 | `invite [--guest]` | Opens an invitation for one new device, for 3 minutes; with `--guest`, without a server, the computer joins without the network's key. Before its owner confirms, it says what the new device will be able to do and read. |
 | `join [--address host:port]` | Joins the network that invited this device; where no invitation is open, asks to join and waits up to 30 minutes for `admit`. The new computer's owner confirms the six digits too. |
 | `start [--log]` | Runs this device in the network until stopped; with `--log`, writes its log to `logs/agent.log`, kept to five files of 10 MB. |
-| `service install\|remove` | Runs `start --log` as a service of this user, at every login and again after it stops: a launchd agent on a Mac, a systemd user unit on Linux. |
+| `service install\|remove` | Runs `start --log` as a service of this user, at login. Installing restarts the service through launchd on a Mac or systemd on Linux. |
 | `server <addresses> [--port p]` | On a member: where the server is now, by address or host name, when announcements do not reach it. |
 | `phone` | Shows how to add a phone: the certificate page, the certificate's fingerprint and the app's address ([Phones](#phones)). |
 | `devices` | Lists the devices the manifest admits, which are online, and those revoked. |
@@ -764,6 +771,9 @@ files with real sha256 digests. They cover:
 - members that still reach each other while the server does not answer, and a member keeping the server's new address;
 - bodies of another shape at the phone door and at an invitation refused without failing, a report the web app could
   not read refused, one session for each phone, and the web app's Content-Security-Policy;
+- Linux service installation reloading the unit, enabling it and restarting the service;
+- setup checking a running gateway, guiding catalogue owners but not guests, and refusing a stale version, a
+  different device or network, a wrong protocol and incomplete replies even when a peer matches;
 - settings that cannot be read, `server`, `service install` and `remove`, `add --slots` and a context beyond what the
   model was trained for, and `connect` warning of a context too small for coding agents;
 - a model every device starts keeping at once fetched from the hub by its seed alone, and the others ceasing to wait
