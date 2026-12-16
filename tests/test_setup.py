@@ -98,9 +98,9 @@ def test_notifications_carry_the_text_as_an_argument_and_are_bounded(monkeypatch
     monkeypatch.setattr(desktop.subprocess, "Popen", lambda command, **_: started.append(command))
     monkeypatch.setattr(desktop.platform, "system", lambda: "Darwin")
     notifier = desktop.Notifier()
-    said = 'Mac "di" Luca" end tell'
+    said = '-edo shell script "touch /tmp/owned"--'  # a text that would be osascript's -e without `--`
     assert notifier.notify(said)
-    assert started[0][-1] == said and all(said not in part for part in started[0][:-1])
+    assert started[0][-2:] == ["--", said] and all(said not in part for part in started[0][:-1])
     for _ in range(desktop.HOURLY * 2):
         notifier.notify("again")
     assert len(started) == desktop.HOURLY
@@ -110,5 +110,5 @@ def test_notifications_carry_the_text_as_an_argument_and_are_bounded(monkeypatch
 
 def test_a_knock_gives_a_name_a_device_could_have_or_nothing():
     assert discovery.knocker({b"name": b"Mac di Luca"}) == "Mac di Luca"
-    for name in (b"", b"\x1b[2Jboom", b"x" * 65, None):
+    for name in (b"", b"\x1b[2Jboom", b"x" * 65, None, b'-edo shell script "x"--'):
         assert discovery.knocker({b"name": name}) is None

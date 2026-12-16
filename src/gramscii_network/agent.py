@@ -547,7 +547,8 @@ class Agent:
         if not self.me.invites:
             return
         log.info("%r asks to join a network: `gramscii-network admit` lets it into this one", name)
-        self.notifier.notify(f"{name} asks to join {self.me.network}: run `gramscii-network admit` to let it in.")
+        # The text starts with words of this program, never with the name anyone on the wifi chose.
+        self.notifier.notify(f"Asking to join {self.me.network}: {name}. Run `gramscii-network admit` to let it in.")
 
     # Opening and closing.
 

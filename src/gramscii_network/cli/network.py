@@ -202,11 +202,16 @@ KNOCKING = 1800  # seconds a computer asks to join before it gives up
 
 
 async def _answered(knock: str) -> tuple[str, int]:
-    """Waits for the invitation that answers this computer's knock, KNOCKING seconds at most; its address."""
+    """Waits for the invitation that answers this computer's knock, KNOCKING seconds at most; its address. It says
+    which device and network answered, as they name themselves: the digits, compared on both sides, tell whether it
+    is the one its owner meant."""
     deadline = time.monotonic() + KNOCKING
     while time.monotonic() < deadline:
         for _, info in await browse(pairing.SERVICE, 3):
             if info.properties.get(b"for") == knock.encode():
+                device = knocker(info.properties) or "?"
+                network = knocker({b"name": info.properties.get(b"network_name")}) or "?"
+                print(f"Answered by {device!r}, for the network {network!r}.")
                 return info.parsed_addresses(IPVersion.V4Only)[0], info.port
     raise SystemExit(f"No device let this computer in within {KNOCKING // 60} minutes: nothing was joined.")
 

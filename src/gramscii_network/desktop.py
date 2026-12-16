@@ -33,9 +33,10 @@ class Notifier:
 
 
 def _command(text: str) -> list[str] | None:
-    # The text goes as an argument, never inside the script: a name with quotes cannot become AppleScript.
+    # The text goes as an argument, never inside the script, so a name with quotes cannot become AppleScript; and
+    # after `--`, so a text starting with a dash cannot become an option, such as osascript's -e, which runs a script.
     if platform.system() == "Darwin":
         script = ["on run argv", f'display notification (item 1 of argv) with title "{TITLE}"', "end run"]
-        return ["osascript", *(part for line in script for part in ("-e", line)), text]
+        return ["osascript", *(part for line in script for part in ("-e", line)), "--", text]
     sender = shutil.which("notify-send")
-    return [sender, TITLE, text] if sender else None
+    return [sender, "--", TITLE, text] if sender else None

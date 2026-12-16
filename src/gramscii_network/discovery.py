@@ -203,9 +203,10 @@ class Knocks:
 
 
 def knocker(properties: dict) -> str | None:
-    """The name a knock gives, None when it is not one a device could have."""
+    """The name a knock gives, None when it is not one a device could have, or when it starts with a dash, which a
+    command it reaches could take for an option."""
     name = _text(properties, b"name")
-    return name if 0 < len(name) <= 64 and name.isprintable() else None
+    return name if 0 < len(name) <= 64 and name.isprintable() and not name.startswith("-") else None
 
 
 class Knock:

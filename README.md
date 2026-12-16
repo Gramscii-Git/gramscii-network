@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.10.0** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.10.1** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -411,7 +411,7 @@ cannot or when the help does not list the options it starts llama-server with.
 By hand, the package alone:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.0/gramscii_network-0.10.0-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.1/gramscii_network-0.10.1-py3-none-any.whl
 gramscii-network setup                              # or the commands of the quick start
 ```
 
@@ -426,10 +426,13 @@ A computer in no network asks to join one, and a device of the network lets it i
    name, asks to join, and waits. The announcement carries nothing else.
 2. **The network tells its owners.** Every device that can let it in, one that holds the network's key, shows a
    notification (on a Mac, and on Linux with `notify-send`), logs it, and lists it in `status`. Anyone on the wifi
-   can ask: a device shows at most 5 notifications an hour, and nothing else follows from asking.
+   can ask: a device shows at most 5 notifications an hour, and nothing else follows from asking. A name that
+   starts with a dash, which a command could take for an option, is left aside, and a notification starts with this
+   program's words, never with the name.
 3. **An owner lets it in** with `gramscii-network admit` on any of those devices, which opens an invitation for that
    computer alone. The computer takes it by itself, and **both** screens show six digits: the owner confirms on the
-   device that admits, and the computer's owner on the computer, before it keeps anything. Someone else on the wifi
+   device that admits, and the computer's owner on the computer, before it keeps anything; the computer says which
+   device and network answered it, as they name themselves. Someone else on the wifi
    who answered the computer, with an invitation into a network of their own under the same name, shows other
    digits.
 

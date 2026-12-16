@@ -8,7 +8,7 @@
 # service of this user. Run it again to update: setup keeps the network this computer is in.
 set -eu
 
-VERSION=0.10.0
+VERSION=0.10.1
 WHEEL="https://github.com/Gramscii-Git/gramscii-network/releases/download/v$VERSION/gramscii_network-$VERSION-py3-none-any.whl"
 
 if ! command -v uv >/dev/null 2>&1; then
