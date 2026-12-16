@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.9.0** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.9.1** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -105,18 +105,19 @@ devices:
    has a seed, the device the plan gives it to first, and only the seed fetches it from Hugging Face; the others that
    keep it wait for the seed to hold it, downloading meanwhile the other models of their share, then take it from the
    seed. They stop waiting when the seed's download failed, as when it has no internet, when the seed holds the file
-   without lending it now, or when the seed is not heard from, and the plan then names another. Measured on three
-   devices of one Mac with Qwen3.5-0.8B (0.8 GB): one download of about 5 minutes from Hugging Face, then 4 seconds for
-   each of the two others, where each of the three had taken 5 minutes before. The log says where each model came from,
-   and `status` shows each download under way and how far it got, and each that failed. A member downloads from the
-   server at each of its addresses in turn, until one answers within 10 seconds. An interrupted download goes on from
-   where it stopped, and one whose source sends more than the file's size stops. A day after a device first sees that a
-   model was removed from the catalogue, by its own clock, which runs on while it sleeps or is off, it deletes the files
-   it wrote for it, unless the model was added back; no other file of `models/` is touched. The file of a model the plan
-   gives another device stays until the disk is needed for this device's share: then the files of removed models go
-   first, then the largest, and a ready file only once another device that lends holds that model ready, as it may be
-   the copy the network can use. None goes while a llama-server or a download holds it, and a download that finds no
-   room waits.
+   without lending it now, or when the seed is not heard from, and the plan then names another; however the seed says
+   its download goes, they wait for it no longer than the file takes at 5 MB a second, 15 minutes at least. Measured on
+   three devices of one Mac with Qwen3.5-0.8B (0.8 GB): one download of about 5 minutes from Hugging Face, then 4
+   seconds for each of the two others, where each of the three had taken 5 minutes before. The log says where each model
+   came from, and `status` shows each download under way and how far it got, and each that failed. A member downloads
+   from the server at each of its addresses in turn, until one answers within 10 seconds. An interrupted download goes
+   on from where it stopped, and one whose source sends more than the file's size stops. A day after a device first sees
+   that a model was removed from the catalogue, by its own clock, which runs on while it sleeps or is off, it deletes
+   the files it wrote for it, unless the model was added back; no other file of `models/` is touched. The file of a
+   model the plan gives another device stays until the disk is needed for this device's share: then the files of removed
+   models go first, then the largest, and a ready file only once another device that lends holds that model ready, as it
+   may be the copy the network can use. None goes while a llama-server or a download holds it, and a download that finds
+   no room waits.
 5. **Serve.**
    - **Its own apps**, on `127.0.0.1` only.
    - **The other devices**, through its door, when its owner lets it lend ([Settings](#settings)). A request it took
@@ -137,9 +138,8 @@ devices:
    - **A Mac stays awake** while it answers a request, and may sleep again once none runs.
    - **Where a request goes.** To a device that holds the model and has a slot of its llama-server free, in this
      order: the device that answered the same conversation last, since its llama-server still holds that
-     conversation's prompt; the asking device, unless another is at least two steps faster with the model (about four
-     times), as [How fast a device is](#how-fast-a-device-is) measures; the other free devices, the fastest with the
-     model first, then the least busy. A
+     conversation's prompt; the asking device, however fast another says it is; the other free devices, the fastest
+     with the model first ([How fast a device is](#how-fast-a-device-is)), then the least busy. A
      conversation is the one its app names, with `prompt_cache_key` in the body or the `X-Session-Affinity` header,
      as Pi does; otherwise its messages up to the first of the user, which each of its requests repeats. A device
      whose slots are all taken passes the request to another copy; when no copy has a slot free, the request waits
@@ -183,8 +183,10 @@ guess: 500 GB/s for a graphics card, 120 for Apple Silicon, 30 for a processor.
 
 - **The plan** compares devices in steps that double, so figures that wander with the load move no model file: two
   devices a step apart differ by about twice.
-- **The gateway** compares, for each model, the pace each device measured with it, the tokens a second, and where a
-  device has not answered with it, its figure divided by the model's size.
+- **The gateway** compares, for each model, the pace each other device measured with it, the tokens a second, and
+  where a device has not answered with it, its figure divided by the model's size. What a device says of its speed
+  orders only the other devices: a request the asking device can answer stays there, so no device draws requests to
+  itself by saying it is fast.
 - **Measured on one Mac mini** with Qwen3.5-0.8B: 82 tokens a second, 68 GB/s, the same on three devices of it. A small
   model reads less than the memory could give, so its figure is lower than the chip's; a mixture of experts reads only
   the experts it uses, so its figure is higher. Each device is measured on the models it answers: two devices are
@@ -234,7 +236,8 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
   hardware it has is asked over TLS.
 - **Private keys.** A device's own private key never leaves it.
 - **The network's key.** Without a server every computer holds it, so it can invite, unless it joined as a guest
-  (`invite --guest`): a guest uses and lends models, and can neither invite, revoke nor serve phones. With a server
+  (`invite --guest`): a guest uses and lends models, and can neither invite, revoke nor serve phones, nor change the
+  catalogue: `add` and `remove` refuse there, and no device takes a guest's copy of the catalogue. With a server
   only the server holds it, so no member can pass for the server.
 - **Where the doors open.** The door and the phone door listen on every network the device is on, or only on its
   addresses within `subnets` when the settings name some; announcements then go only there too.
@@ -274,13 +277,16 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
   device holds and `devices` lists.
 - **Without a server, a device that is off when another is revoked is revoked too,** and pairs again: the new
   network key reaches only the devices that answer. Such a device, and the one revoked, notice it: when the devices of
-  their manifest have announced another network key for 2 minutes, the log and `status` say so, and how to pair
-  again.
+  their manifest have announced another network key for 2 minutes and none of them answers over TLS under the key it
+  holds, the log and `status` say so, and how to pair again. Announcements, which anyone on the local network can
+  make, are not enough alone.
 - **What a device says of its memory and disk is believed.** A device that overstates them is given more models,
   and the requests for them.
 - **The device that answers a request reads it.** Every device of the network must be trusted with the requests
   sent to the models it holds; `invite` and `join` say so. A device whose requests must stay among some devices
-  names them in `ask_only` ([Settings](#settings)): its apps' and phones' requests go to no other.
+  names them in `ask_only` ([Settings](#settings)): its apps' and phones' requests go to no other. A device is named
+  there by its id, or by the name the manifest declares for it, which its owner saw when it paired, never by the name
+  it gives of itself; a name two devices of the manifest share names neither.
 - **The web app runs only its own files.** The phone door serves it with a Content-Security-Policy that admits its own
   scripts and WebAssembly and no script inside a page or from elsewhere.
 - **A phone's key lives in its browser** and never leaves it, not even to the web app: the browser makes it with
@@ -387,7 +393,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.9.0/gramscii_network-0.9.0-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.9.1/gramscii_network-0.9.1-py3-none-any.whl
 gramscii-network --version
 ```
 
@@ -728,7 +734,10 @@ files with real sha256 digests. They cover:
   gateway asking a device far faster than itself first;
 - guests: using and lending models without the network's key, through a new key, and neither inviting nor revoking;
   `ask_only` keeping a device's requests among the devices it names;
-- devices that share a name told apart by their ids.
+- devices that share a name told apart by their ids;
+- what a device says of itself never widening where requests go: `ask_only` matched against the manifest's names, a
+  device that says it is fast never asked before the asking one, and a seed that never finishes not waited for beyond
+  a bound; announcements alone not telling a device it was left out; a guest's catalogue not taken.
 
 `tests/test_real.py` runs against the real llama-server and a real GGUF file, which the stand-in cannot replace: every
 slot answered at once with its whole context, a model larger than the budget never started, a real llama-server left

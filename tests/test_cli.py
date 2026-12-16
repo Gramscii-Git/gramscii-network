@@ -149,7 +149,7 @@ def test_a_guest_neither_invites_nor_revokes_and_each_side_is_told_what_joining_
     bundle = manifest.welcome(first, {"key": public, "name": "Laptop", "kind": "computer"}, None, guest=True)
     identity.join(tmp_path / "g", bundle, key)
     monkeypatch.setenv("GRAMSCII_NETWORK_HOME", str(tmp_path / "g"))
-    for command in (("invite",), ("revoke", "Mac A", "--yes")):
+    for command in (("invite",), ("revoke", "Mac A", "--yes"), ("remove", "chat")):
         with pytest.raises(SystemExit, match="guest of the network, without its key"):
             run(monkeypatch, *command)
     server = manifest.create(tmp_path / "s", "office", True, "Server")

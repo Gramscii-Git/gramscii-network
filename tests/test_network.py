@@ -1241,11 +1241,9 @@ async def test_a_device_sends_its_requests_only_to_the_devices_its_settings_name
     a.agent.settings = replace(a.agent.settings, ask_only=("Mac C",))
     status, _, answer = await a.ask("tiny")
     assert status == 404 or status == 503, answer  # Mac B holds it, but this device does not send it there
-    a.agent.settings = replace(a.agent.settings, ask_only=("Mac B",))
+    a.agent.settings = replace(a.agent.settings, ask_only=(b.me.device,))  # by id: both are named Mac in the manifest
     status, device, _ = await a.ask("tiny")
     assert status == 200 and device == "Mac B"
-    a.agent.settings = replace(a.agent.settings, ask_only=(b.me.device,))  # by id too
-    assert (await a.ask("tiny"))[0] == 200
 
 
 async def test_devices_that_share_a_name_are_told_apart_by_their_ids(mesh):
@@ -1255,3 +1253,48 @@ async def test_devices_that_share_a_name_are_told_apart_by_their_ids(mesh):
     a.agent.machine = replace(a.agent.machine, name="Mac B")  # two computers of the same model, named alike
     named = a.agent.serving._names()
     assert named == {a.me.device: f"Mac B [{a.me.device[:6]}]", b.me.device: f"Mac B [{b.me.device[:6]}]"}
+
+
+async def test_what_a_device_says_of_itself_never_widens_where_requests_go_nor_leaves_it_waiting_for_ever(
+    mesh, fake_hub
+):
+    a, b, tiny = mesh
+    for node in (a, b):
+        await node.agent.keeper.download(tiny)
+    await a.agent._mesh_round()
+    a.agent.settings = replace(a.agent.settings, ask_only=("Mac Studio",))
+    a.agent.peers[b.me.device].state["name"] = "Mac Studio"  # Mac B calls itself what this device trusts
+    assert a.agent.serving._lenders(tiny) == []  # the manifest names it Mac, whatever it says
+    a.agent.settings = replace(a.agent.settings, ask_only=())
+    a.agent.peers[b.me.device].state.update(speed=10**9, rates={"tiny": 10**6})  # it says it is very fast
+    assert a.agent.serving._holders(tiny, True, None)[0][0] == a.me.device  # this device still answers first
+    a.files.delete(tiny.weights)
+    a.agent.plan = replace(a.agent.plan, seeds={"tiny": b.me.device})
+    b_state = a.agent.peers[b.me.device].state
+    b_state.update(ready=[], stalled=[])  # a seed that says it fetches the model and never holds it
+    assert a.agent.keeper.waits_for_seed(tiny)
+    a.agent.keeper.since["tiny"] -= keeping.SEED_WAIT
+    assert not a.agent.keeper.waits_for_seed(tiny)  # waited long enough: from the hub
+
+
+async def test_announcements_alone_do_not_tell_a_device_it_was_left_out(mesh):
+    a, b, _ = mesh
+    await a.agent._mesh_round()
+    a.agent.elsewhere(b.me.device)  # anyone on the local network may announce Mac B under another key
+    a.agent.left_out_since -= agent.LEFT_OUT
+    assert not a.agent.left_out() and a.agent.left_out_since is None  # Mac B still answers over TLS
+
+
+async def test_a_guest_s_copy_of_the_catalogue_is_not_taken(tmp_path, fake_hub):
+    tiny = await tiny_model("tiny", "tiny-Q4_K_M.gguf")
+    first = created(tmp_path / "a", "home")
+    guest = paired(tmp_path / "g", first, None, "Guest", guest=True)
+    catalogue.save(guest.root, catalogue.Catalogue(()).put(tiny))  # the guest adds a model by hand
+    a, g = await Node(first, "Mac A").start(), await Node(guest, "Guest").start()
+    try:
+        a.agent.seen(guest.device, Seen(guest.device, ("127.0.0.1",), g.port))
+        await a.agent._mesh_round()
+        assert a.agent.catalogue.get("tiny") is None and a.agent.peers[guest.device].state is not None
+    finally:
+        await a.close()
+        await g.close()

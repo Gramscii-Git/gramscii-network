@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 log = logging.getLogger("gramscii-network")
 
 RETRY = 600  # seconds before a failed download is tried again
+SEED_WAIT = 900  # seconds a device waits for a model's seed at least
+SEED_PACE = 5_000_000  # bytes a second a seed's download is waited for at, at most
 PREPARING = 30  # seconds before asking again for a file the server is still fetching
 GRACE = 86400  # seconds a removed model's file stays, so a model removed by mistake comes back without a download
 SEEN = "removed.json"  # when this device first saw each removed model removed, kept across restarts
@@ -89,6 +91,7 @@ class Keeper:
         self.waiting: dict[str, float] = {}  # model name -> when its download may be tried again
         self.current: catalogue.Model | None = None  # the model downloading now
         self.awaited: set[str] = set()  # the models waiting for their seed, as last logged
+        self.since: dict[str, float] = {}  # model -> when this device began waiting for its seed
         self.mirroring: set[str] = set()
         # sha256 of a removed model -> when this device first saw it removed, by its own clock, which runs on while it
         # sleeps or is off
@@ -167,7 +170,12 @@ class Keeper:
         if all(self.holders(weights) for weights in model.files):
             return False
         state = next((p.state for p in agent.peers.values() if p.state and p.state["device"] == seed), None)
-        return state is not None and model.name not in state["stalled"] and model.name not in state["ready"]
+        if state is None or model.name in state["stalled"] or model.name in state["ready"]:
+            return False
+        # However the seed says its download goes, it is not waited for beyond the time the file takes at 5 MB a
+        # second, and 15 minutes at least: a seed that never finishes does not keep the others from the model.
+        began = self.since.setdefault(model.name, time.monotonic())
+        return time.monotonic() - began < max(SEED_WAIT, model.size / SEED_PACE)
 
     def log_awaited(self, models: list[catalogue.Model]) -> None:
         """Logs the models that start or stop waiting for their seed, once each time."""

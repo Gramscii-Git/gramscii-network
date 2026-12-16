@@ -13,8 +13,16 @@ from .network import gateway, gb, here, running
 
 
 def _editable(root) -> None:
-    if (root / "identity.json").exists() and identity.load(root).role == "member":
+    if not (root / "identity.json").exists():
+        return
+    me = identity.load(root)
+    if me.role == "member":
         raise SystemExit("This network has a server: change its catalogue on the server.")
+    if not me.invites:
+        raise SystemExit(
+            "This computer is a guest of the network, without its key: change the catalogue on a computer that"
+            " holds it."
+        )
 
 
 async def search(words: str, limit: int) -> None:

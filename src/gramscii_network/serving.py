@@ -54,7 +54,6 @@ AFFINITY = "X-Session-Affinity"  # the header in which an app may name a convers
 DEVICE = web.RequestKey("device", str)  # the admitted device a request through the peer door comes from
 NEAR = 3  # seconds to reach another device at one of its addresses: on the same network it answers well within them
 SHUNNED = 30  # seconds a device that could not be reached is asked after every other one
-FASTER = 2  # steps that double a device is faster than this one by, to be asked before this one (speed.py)
 # The event that ends a streamed answer cut off once it began, as the OpenAI format streams an error.
 CUT = (
     b'data: {"error": {"message": "the answer was cut off: the device answering stopped before its end",'
@@ -194,6 +193,16 @@ class Serving:
         finally:
             agent.servers.release(model, url)
 
+    def _asks(self, device: str) -> bool:
+        """Whether this device's settings let its requests go to `device`: by its id, or by the name the manifest
+        declares for it, which its owner saw when it paired, never the name it gives of itself; a name two devices of
+        the manifest share names neither."""
+        agent = self.agent
+        entry = agent.manifest.get(device)
+        names = [admitted.name for admitted in agent.manifest.admitted]
+        name = entry.name if entry is not None and names.count(entry.name) == 1 else None
+        return agent.settings.asks(device, name)
+
     def _pace(self, model: catalogue.Model, state: dict) -> int:
         """How fast a device writes the model, in steps that double (speed.py)."""
         return step(pace(model, state["speed"], state["rates"], state["accelerator"]))
@@ -203,14 +212,10 @@ class Serving:
         the fastest with it, then the least busy."""
         now = time.monotonic()
         peers = self.agent.peers.values()
-        asks = self.agent.settings.asks
         lenders = [
             p
             for p in peers
-            if p.state
-            and p.state["lending"]
-            and model.name in p.state["ready"]
-            and asks(p.state["device"], p.state["name"])
+            if p.state and p.state["lending"] and model.name in p.state["ready"] and self._asks(p.state["device"])
         ]
         return sorted(
             lenders,
@@ -225,22 +230,12 @@ class Serving:
     def _holders(self, model: catalogue.Model, here: bool, last: str | None) -> list[tuple[str, Peer | None]]:
         """The devices to ask, with the peer each is (None for this device): this device when it may answer and holds
         the model, then the free devices that hold it, best first; `last`, which answered the conversation last,
-        before them all. A device FASTER steps faster than this one with the model goes before it: the request then
-        leaves this device, for an answer at least about four times as fast."""
-        agent = self.agent
-        lenders = [(peer.seen.device, peer) for peer in self._lenders(model)]
-        if not (here and model.name in agent.ready()):
-            holders = lenders
-        else:
-            mine = step(pace(model, agent.speed.figure(), agent.speed.rates(), agent.machine.accelerator))
-            now = time.monotonic()
-            faster = [
-                (device, peer)
-                for device, peer in lenders
-                if self._pace(model, peer.state) >= mine + FASTER
-                and now - self.shunned.get(device, -SHUNNED) >= SHUNNED
-            ]
-            holders = [*faster, (agent.me.device, None), *(holder for holder in lenders if holder not in faster)]
+        before them all. However fast another device says it is, a request this device can answer stays here: what
+        a device says of its speed decides only the order of the others."""
+        holders: list[tuple[str, Peer | None]] = (
+            [(self.agent.me.device, None)] if here and model.name in self.agent.ready() else []
+        )
+        holders += [(peer.seen.device, peer) for peer in self._lenders(model)]
         return sorted(holders, key=lambda holder: holder[0] != last)
 
     def _resting(self, model: catalogue.Model, here: bool) -> bool:
@@ -249,13 +244,12 @@ class Serving:
         agent = self.agent
         if not here and agent.settings.lend != "never" and model.name in agent.ready():
             return True
-        asks = agent.settings.asks
         return any(
             p.state
             and p.state["lends"]
             and not p.state["lending"]
             and model.name in p.state["ready"]
-            and asks(p.state["device"], p.state["name"])
+            and self._asks(p.state["device"])
             for p in agent.peers.values()
         )
 

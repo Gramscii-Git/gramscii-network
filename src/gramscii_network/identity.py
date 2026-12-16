@@ -85,9 +85,10 @@ class Settings:
     subnets: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()  # where the doors open; () for everywhere
     ask_only: tuple[str, ...] = ()  # the devices, by name or id, this device's requests may go to; () for all
 
-    def asks(self, device: str, name: str) -> bool:
-        """Whether this device's apps and phones may send a request to the device with this id and name."""
-        return not self.ask_only or device in self.ask_only or name in self.ask_only
+    def asks(self, device: str, name: str | None) -> bool:
+        """Whether this device's apps and phones may send a request to the device with this id and, when it is one
+        the manifest declares for it alone, this name."""
+        return not self.ask_only or device in self.ask_only or (name is not None and name in self.ask_only)
 
 
 def settings(root: Path) -> Settings:

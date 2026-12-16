@@ -268,6 +268,11 @@ class Agent:
     def left_out(self) -> bool:
         """Whether the devices of this network have announced another key for LEFT_OUT seconds: the time a new key
         takes to reach a device that was not revoked has passed."""
+        if any(peer.state for peer in self.peers.values()):
+            # A device of this network still answers over TLS under this device's key: the announcements of another
+            # key, which anyone on the local network can make, did not leave this device out.
+            self.left_out_since = None
+            return False
         since = self.left_out_since
         if since is None or time.monotonic() - since < LEFT_OUT:
             return False
@@ -360,7 +365,8 @@ class Agent:
                 peer.state = None
                 continue
             peer.state, peer.misses = state, 0
-            if state["catalogue"] != self.catalogue.digest:
+            # A guest holds no network key: it may not change the catalogue, so its copy is not taken.
+            if state["catalogue"] != self.catalogue.digest and self.manifest.get(peer.seen.device).kind != "guest":
                 entries = await self._call(peer.seen, "GET", "/catalogue")
                 if entries is not None:
                     self._keep(catalogue.merge(self.catalogue, catalogue.imported(entries, peer.seen.device)))
