@@ -9,7 +9,7 @@ use x25519_dalek::StaticSecret;
 
 use crate::door;
 use crate::pairing::Offer;
-use crate::phone::Phone;
+use crate::phone::{Key, Phone};
 
 fn random() -> Result<[u8; 32], String> {
     let mut bytes = [0u8; 32];
@@ -22,8 +22,8 @@ fn decoded(value: &Value) -> Result<Vec<u8>, String> {
 }
 
 async fn pair(name: String, show: WriteSignal<Option<String>>) -> Result<Phone, String> {
-    let key = Phone::new_key();
-    let request = json!({"key": Phone::public_pem(&key), "name": name, "kind": "phone"}).to_string();
+    let key = Key::generate().await?;
+    let request = json!({"key": key.public_pem, "name": name, "kind": "phone"}).to_string();
     let offer = Offer::new(StaticSecret::from(random()?), random()?, request);
     let commit = json!({"commitment": STANDARD.encode(offer.commitment)});
     let answer = door::call("POST", "/pair/commit", Some(&commit), None).await?;
@@ -39,9 +39,7 @@ async fn pair(name: String, show: WriteSignal<Option<String>>) -> Result<Phone, 
     let opened = agreement.open(&decoded(&sealed["nonce"])?, &decoded(&sealed["box"])?)?;
     let bundle: Value = serde_json::from_slice(&opened).map_err(|_| "the computer's answer is not JSON")?;
     let field = |key: &str| bundle[key].as_str().map(String::from).ok_or(format!("the answer lacks {key}"));
-    let phone = Phone::paired(&key, field("device")?, name, field("network")?);
-    phone.save()?;
-    Ok(phone)
+    Phone::paired(key, field("device")?, name, field("network")?).await
 }
 
 #[component]

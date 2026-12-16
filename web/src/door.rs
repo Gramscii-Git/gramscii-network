@@ -87,7 +87,10 @@ pub async fn open(phone: &Phone) -> Result<Session, Refusal> {
     let challenge = call("GET", "/phone/challenge", None, None).await?;
     let challenge = challenge["challenge"].as_str().ok_or("no challenge".to_string())?.to_string();
     let bytes = STANDARD.decode(&challenge).map_err(|_| "the challenge is not base64".to_string())?;
-    let signed = json!({"device": phone.device, "challenge": challenge, "signature": phone.sign(&bytes)});
+    let signature = phone.sign(&bytes).await.map_err(|message| {
+        Refusal::new(if message == crate::phone::LOST { "no_key" } else { "browser" }, message)
+    })?;
+    let signed = json!({"device": phone.device, "challenge": challenge, "signature": signature});
     let answer = call("POST", "/phone/session", Some(&signed), None).await?;
     Ok(Session { token: answer["token"].as_str().ok_or("no token".to_string())?.to_string() })
 }

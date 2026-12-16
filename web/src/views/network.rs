@@ -114,8 +114,9 @@ pub fn Network(phone: Phone, set_phone: WriteSignal<Option<Phone>>) -> impl Into
                 <p>{name}</p>
             </header>
             {move || problem.get().map(|problem| {
-                // Only a phone the network no longer admits has a reason to forget it; any other refusal passes.
-                let refused = problem.kind == "not_admitted";
+                // Only a phone the network no longer admits, or whose browser lost its key, has a reason to forget it;
+                // any other refusal passes.
+                let refused = problem.kind == "not_admitted" || problem.kind == "no_key";
                 view! {
                     <section class="problem">
                         <p>{problem.message}</p>

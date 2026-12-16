@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.8.0** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.8.1** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -241,8 +241,12 @@ In step 2 the workstation also takes copies of the embedding and small chat mode
   sent to the models it holds.
 - **The web app runs only its own files.** The phone door serves it with a Content-Security-Policy that admits its own
   scripts and WebAssembly and no script inside a page or from elsewhere.
-- **A phone's key lives in its browser,** in the page's storage. Whoever can read that browser's data can act as the
-  phone until it is revoked: see the network and ask its models, nothing more.
+- **A phone's key lives in its browser** and never leaves it, not even to the web app: the browser makes it with
+  WebCrypto as a key that cannot be extracted, keeps it in the page's IndexedDB, and only signs with it. What pairing
+  gave, the phone's id, name and network, is in the page's storage beside it. A script running in the page could
+  still have the browser sign until it is closed, but could not carry the key away. A phone paired by an earlier
+  version moves its key into the browser at its first signature, and the key's bytes leave the page's storage; one
+  whose browser lost the key offers to forget the network and pair again.
 - **A phone trusts the certificate it installs on the strength of its fingerprint.** The page hands it out over
   plain HTTP, because the phone trusts nothing of the network yet: someone on the same network could hand out
   another, and only the comparison of the fingerprint with the one the computer printed tells them apart.
@@ -340,7 +344,7 @@ Requirements:
 Install the package of the latest release, which carries the phone app already built:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.8.0/gramscii_network-0.8.0-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.8.1/gramscii_network-0.8.1-py3-none-any.whl
 gramscii-network --version
 ```
 
@@ -587,7 +591,7 @@ order of the exchanges.
 uv run pytest -q
 uvx ruff check src tests
 web/build.sh            # the phone app, into src/gramscii_network/web
-cd web && cargo test    # the phone's pairing, against the values the computer's tests hold
+cd web && cargo test    # the phone's pairing, against the values the computer's tests hold, and its signatures
 ```
 
 The phone app needs Rust with the `wasm32-unknown-unknown` target, and `wasm-bindgen-cli` at the version
@@ -697,10 +701,12 @@ The phone app, under `web/src/`:
 | File | Job |
 |---|---|
 | `pairing.rs` | pairing, the same as `pairing.py` |
-| `phone.rs` | the phone's own key, kept by the browser, and its signature |
+| `phone.rs` | the phone's own key, kept by the browser, and its signature turned into the DER the phone door verifies |
 | `door.rs` | requests to the phone door, sessions, answers read as they stream |
 | `capacity.rs` | what the phone could hold, measured in the browser |
 | `views/` | the screens: pairing, the network, the conversation with a model |
+
+Beside them, `web/main.js` starts the app and `web/key.js` holds the phone's key in WebCrypto and IndexedDB.
 
 ## License
 

@@ -10,4 +10,4 @@ out=../src/gramscii_network/web
 rm -rf "$out"
 mkdir -p "$out"
 wasm-bindgen --target web --no-typescript --out-dir "$out" target/wasm32-unknown-unknown/release/gramscii_network_web.wasm
-cp index.html main.js style.css "$out"/
+cp index.html main.js key.js style.css "$out"/
