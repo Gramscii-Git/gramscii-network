@@ -4,6 +4,7 @@
 
 mod capacity;
 mod door;
+mod labels;
 mod pairing;
 mod phone;
 mod views;
@@ -15,11 +16,16 @@ use phone::Phone;
 
 #[component]
 fn App() -> impl IntoView {
-    let (phone, set_phone) = signal(Phone::load());
-    move || match phone.get() {
+    let saved = match Phone::load() {
+        Ok(saved) => saved,
+        Err(message) => return view! {<main><section role="alert">{message}</section></main>}.into_any(),
+    };
+    let (phone, set_phone) = signal(saved);
+    (move || match phone.get() {
         Some(phone) => view! { <views::network::Network phone set_phone/> }.into_any(),
         None => view! { <views::pairing::Pairing set_phone/> }.into_any(),
-    }
+    })
+    .into_any()
 }
 
 #[wasm_bindgen(start)]

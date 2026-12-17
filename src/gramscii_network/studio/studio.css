@@ -62,3 +62,11 @@ header{gap:6px;height:68px}header strong{font-size:19px}header button{padding:8p
 .glass{padding:18px}aside{overflow:visible}.chat{height:85dvh;min-height:460px}#map{height:110px}
 }
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;transform:none!important}}
+#phone{width:100%;margin-top:16px;display:flex;justify-content:space-between;color:var(--accent);background:var(--wash)}
+dialog[open]:has(#scan:not([hidden])){width:min(570px,94%);display:flex;flex-direction:column}
+#scan{order:1;display:grid;grid-template-columns: minmax(150px,40%) minmax(0,1fr);gap:20px;align-items:center;margin-top:18px}
+#panel #detail{order:2;color:var(--soft)}#panel #actions{order:3}
+#scan code{display:block;margin-top:8px;font:13px/1.55 ui-monospace,monospace;user-select:all}
+#scan p,#interface{margin-top:8px}#qr{width:100%;image-rendering:pixelated;border-radius:14px}
+#trust{grid-column:1/-1;background:var(--wash);padding:12px 16px;border-radius:16px}
+@media(max-width:500px){#scan{grid-template-columns:1fr;gap:10px}#qr{width:165px;justify-self:center}dialog{padding:18px}}

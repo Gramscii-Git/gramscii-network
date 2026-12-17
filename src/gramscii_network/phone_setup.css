@@ -1,0 +1,20 @@
+:root{color-scheme:light dark;--ink:#122f37;--soft:#435d66;--accent:#10625f;--wash:#dcf4ef;--paper:#f0f5f7;--glass:#ffffffdb;--line:#1e52531a;--glow:#bceae3;--iris:#dcdaf7}
+@media(prefers-color-scheme:dark){:root{--ink:#f1faf9;--soft:#b6cdd1;--accent:#87e8d1;--wash:#163e40;--paper:#0e1925;--glass:#152737ec;--line:#b3eaf526;--glow:#10474a;--iris:#252843}}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:16px/1.48 system-ui,sans-serif;background:radial-gradient(ellipse at 2% 0%,var(--glow),transparent 55%),radial-gradient(ellipse at 100% 80%,var(--iris),transparent 55%),var(--paper);background-attachment:fixed}
+main{width:min(100%,32rem);margin:auto;padding:20px 18px 40px;counter-reset:step;overflow-wrap:anywhere}
+header{font-weight:750;letter-spacing:-.055em;font-size:20px;margin-bottom:32px}
+header span,em,small,summary{color:var(--accent)}
+header b,em{font-weight:400}
+em{font-family:Georgia,serif}
+small{font:650 11px/1.4 ui-monospace,monospace;letter-spacing:.1em}
+h1{font-size:clamp(38px,11vw,56px);line-height:1;letter-spacing:-.055em;margin:10px 0 16px}
+h2{display:flex;align-items:center;gap:12px;font-size:19px;letter-spacing:-.035em;margin:0}
+h2:before{counter-increment:step;content:counter(step,decimal-leading-zero);font:600 13px ui-monospace,monospace;background:var(--wash);color:var(--accent);border-radius:50%;padding:9px}
+section{padding:18px 19px 10px;border-radius:25px;margin-top:16px;background:var(--glass);box-shadow:0 12px 40px #173a5510}
+p,li{margin:10px 0 16px;color:var(--soft);font-size:15px}
+ol{padding-left:22px}
+.action{display:flex;justify-content:space-between;align-items:center;padding:13px 18px;background:var(--accent);color:var(--paper);text-decoration:none;font-weight:650;border-radius:16px;margin-bottom:5px}
+details+details{border-top:1px solid var(--line)}
+summary{cursor:pointer;padding:13px 0;font-weight:600;font-size:15px}
+code{display:block;color:var(--ink);font:13px/1.65 ui-monospace,monospace;padding:12px;border-radius:14px;background:var(--wash);margin:0 0 12px}

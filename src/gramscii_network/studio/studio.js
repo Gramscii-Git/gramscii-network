@@ -27,6 +27,7 @@ let copy, socket, state, settings, working, failed, timer, pending, answer, fram
 let messages = [];
 const t = (key, vars = {}) => copy[key].replace(/\{(\w+)\}/g, (_, field) => vars[field]);
 function modal(title, detail, actions, digits = "") {
+  show("scan", false);
   $("heading").textContent = title;
   $("detail").textContent = detail;
   $("digits").textContent = digits;
@@ -48,6 +49,7 @@ function readiness() {
   $("model").disabled = talking || messages.length > 0 || !ready;
   $("new").disabled = talking;
   $("invite").disabled = talking;
+  $("phone").disabled = talking;
   $("preview").disabled = talking;
   $("requests").inert = talking;
   show("submit", !talking);
@@ -62,7 +64,9 @@ function run(action, fields = {}) {
   failed = false;
   if (action !== "refresh") { show("error", false); $("panel").close(); }
   working = action;
-  if (["join","admit","invite"].includes(action)) {
+  if (action === "phone") {
+    modal(t("phoneLoading"), "", [button(t("cancel"),cancel)]);
+  } else if (["join","admit","invite"].includes(action)) {
     modal(t("wait"), t(action === "join" ? "join" : "inviting"), [button(t("cancel"),cancel)]);
   } else if (["create","install","preview","add"].includes(action)) {
     modal(t(action === "preview" ? "preview" : action === "add" ? "working" : "setup"), "", []);
@@ -78,7 +82,7 @@ function decide(value) {
 $("panel").oncancel = event => {
   if (working && working !== "refresh") {
     event.preventDefault();
-    if (["invite","admit","join"].includes(working) && !$("digits").textContent) cancel();
+    if (["invite","admit","join","phone"].includes(working) && !$("digits").textContent) cancel();
   }
 };
 function invite(name) {
@@ -88,6 +92,38 @@ function invite(name) {
   if (!server) actions.push(button(t("admin"), () => open(false)));
   actions.push(button(t(server ? "member" : "guest"), () => open(!server),true));
   modal(name ? t("admit",{name}) : t("invite"),t(server ? "server" : "access"),actions);
+}
+let phoneLinks;
+function phoneGuide(seconds) {
+  const opening = seconds !== undefined;
+  const key = opening ? "app" : "setup";
+  const actions = [button(t("cancel"),cancel)];
+  if (!opening) actions.push(button(t("phoneLaunch"),()=>{
+    send({action:"answer",value:true});
+    modal(t("phoneOpening"),"",[button(t("cancel"),cancel)]);
+  },true));
+  modal(opening ? t("phoneWaiting",{minutes:seconds/60}) : t("phoneTitle"),
+    t(opening ? "phoneHelp" : "phoneTrust"),actions);
+  $("phase").textContent = t(opening ? "phoneApp" : "phoneSetup");
+  $("scanHelp").textContent = t(opening ? "phoneScan" : "phoneStart");
+  const select = $("interface");
+  if (!opening) select.replaceChildren(...phoneLinks.map(link=>new Option(link.address)));
+  select.hidden = phoneLinks.length === 1;
+  select.disabled = opening;
+  select.onchange = () => {
+    const link = phoneLinks[select.selectedIndex];
+    const rows = link.codes[key], qr = $("qr");
+    qr.width = qr.height = rows.length;
+    const ctx = qr.getContext("2d");
+    ctx.fillStyle = "white";
+    ctx.fillRect(0,0,qr.width,qr.height);
+    ctx.fillStyle = "black";
+    rows.forEach((row,y)=>row.forEach((dark,x)=>{ if (dark) ctx.fillRect(x,y,1,1); }));
+    $("address").textContent = link[key];
+    qr.setAttribute("aria-label",t("phoneQR",{url:link[key]}));
+  };
+  select.onchange();
+  show("scan",true);
 }
 function draw(time) {
   cancelAnimationFrame(frame);
@@ -149,6 +185,7 @@ function render(view) {
   $("pause").disabled = !own.lends;
   menu?.postMessage({summary,enabled:own.lends,action:$("pause").textContent});
   show("invite",view.invites);
+  show("phone",view.invites);
   show("starter",view.invites && !Object.keys(view.models).length);
   const list = JSON.stringify([view.devices,view.knocking,view.paused]);
   if (lastList !== list) {
@@ -207,6 +244,13 @@ function receive(event) {
     if (working === "refresh" && pending && event.state.screen !== state?.screen) pending = null;
     render(event.state);
   }
+  if (event.noPhoneAddress) error(t("phoneUnavailable"));
+  if (event.phoneSetup) {
+    phoneLinks = event.phoneSetup;
+    $("fingerprint").textContent = event.fingerprint;
+    phoneGuide();
+  }
+  if (event.phoneReady) phoneGuide(event.phoneReady);
   if (event.error) error(event.error);
   if (event.notice) { $("error").textContent=event.notice; show("error",true); }
   if (event.installing) modal(t("setup"),"",[]);
@@ -246,7 +290,7 @@ function receive(event) {
       answer = null;
     }
     if (!["refresh","preview"].includes(action)) $("panel").close();
-    if (!failed && ["invite","admit","add"].includes(action)) {
+    if (!failed && ["invite","admit","add","phone"].includes(action)) {
       modal(t(action === "add" ? "added" : "paired"),"",[button(t("dismiss"),()=>$("panel").close(),true)]);
     }
     readiness();
@@ -263,6 +307,7 @@ function receive(event) {
 }
 $("create").onsubmit = e => { e.preventDefault(); run("create",{name:$("name").value}); };
 $("join").onclick = ()=>run("join");
+$("phone").onclick = ()=>run("phone");
 $("invite").onclick = ()=>invite();
 $("install").onclick = ()=>run("install");
 $("preview").onclick = ()=>run("preview");

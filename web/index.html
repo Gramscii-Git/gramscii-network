@@ -3,11 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f6f5f2">
-  <title>gramscii-network</title>
+  <meta name="theme-color" content="#edf4f6" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0c1925" media="(prefers-color-scheme: dark)">
+  <title>Gramscii Network</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <main id="startup">
+    <header><strong>gramscii network</strong></header>
+    <section>
+      <h2 id="loading">Opening Gramscii…</h2>
+      <noscript>Allow JavaScript to run the phone app.</noscript>
+      <p hidden id="crypto">Open the verified HTTPS address in a browser with WebCrypto. Check certificate trust on this phone.</p>
+      <p hidden id="storage">Use a regular browser tab with site storage and IndexedDB enabled.</p>
+      <p hidden id="wasm">The phone app could not start. Check Wi-Fi and use a browser with WebAssembly enabled.</p>
+    </section>
+  </main>
   <script type="module" src="main.js"></script>
 </body>
 </html>

@@ -352,3 +352,92 @@ async def test_the_web_app_runs_only_its_own_scripts(home, tmp_path, monkeypatch
         async with session.get(f"{Phone(node).base}/", ssl=Phone(node).trust) as response:
             policy = response.headers["Content-Security-Policy"]
     assert "script-src 'self' 'wasm-unsafe-eval'" in policy and "'unsafe-inline'" not in policy
+
+
+async def test_setup_guide_links_to_the_receiving_interface_even_with_an_untrusted_host(home):
+    node, _ = home
+    url = f"http://127.0.0.1:{node.settings.certificate_port}"
+    async with ClientSession() as session:
+        async with session.get(url, headers={"Host": "example.org:9000"}) as response:
+            page = await response.text()
+            assert response.headers["Cache-Control"] == "no-store"
+            assert "default-src 'none'" in response.headers["Content-Security-Policy"]
+        async with session.get(f"{url}/phone_setup.css") as response:
+            assert response.status == 200 and response.content_type == "text/css"
+    assert "example.org" not in page
+    assert f'href="https://127.0.0.1:{node.settings.phone_port}/"' in page
+    assert "Certificate Trust Settings" in page and "CA certificate" in page
+
+
+async def test_studio_phone_invite_starts_after_trust_and_only_admits_a_phone(home, monkeypatch):
+    from gramscii_network.cli import network
+    from gramscii_network.studio.workspace import Workspace
+
+    node, _ = home
+    root = node.me.root
+    monkeypatch.setenv("GRAMSCII_NETWORK_HOME", str(root))
+    (root / "settings.toml").write_text(
+        f"gateway_port = {node.gateway.port}\nphone_port = {node.settings.phone_port}\n"
+        f'certificate_port = {node.settings.certificate_port}\nsubnets = ["127.0.0.0/8"]\n'
+    )
+    events = asyncio.Queue()
+    work = Workspace(root, events.put_nowait)
+    await work.operate({"action": "phone"})
+    assert events.get_nowait() == {"noPhoneAddress": True}
+    assert not (root / phones.INVITATION).exists()
+
+    async def open_invitation():
+        phone = Phone(node)
+        worker = asyncio.create_task(work.operate({"action": "phone"}))
+        event = await events.get()
+        assert event["fingerprint"] == phones.fingerprint(root)
+        (link,) = event["phoneSetup"]
+        assert link["app"] == phone.base + "/"
+        assert link["setup"] == f"http://127.0.0.1:{node.settings.certificate_port}/"
+        assert link["codes"]["setup"] != link["codes"]["app"]
+        assert not (root / phones.INVITATION).exists()
+        work.question.set_result(True)
+        assert await events.get() == {"phoneReady": pairing.WINDOW}
+        return worker, phone
+
+    def interfaces(subnets):
+        assert subnets == (ipaddress.ip_network("127.0.0.0/8"),)
+        return ["127.0.0.1", "10.0.0.3", "203.0.113.1"]
+
+    monkeypatch.setattr(phones, "addresses", interfaces)
+    worker, phone = await open_invitation()
+    with pytest.raises(SystemExit, match="already open"):
+        await network.invite(dialog=work, phone_only=True)
+    request = {"key": phone.public, "name": "Pocket", "kind": "computer"}
+    with pytest.raises(SystemExit, match="refused"):
+        await pairing.join(f"{phone.base}/pair", request, lambda digits: None, ssl=phone.trust)
+    with pytest.raises(ValueError, match="declined"):
+        await worker
+    assert not (root / phones.INVITATION).exists()
+    assert not any(entry.name == "Pocket" for entry in manifest.load(root).admitted)
+    worker, phone = await open_invitation()
+    request.update(kind="phone", key=phone.public)
+    shown = []
+    join = asyncio.create_task(pairing.join(f"{phone.base}/pair", request, shown.append, ssl=phone.trust))
+    check = (await events.get())["confirm"]
+    assert check["kind"] == "phone" and shown == [check["digits"]]
+    work.question.set_result(True)
+    bundle = await join
+    await worker
+    assert bundle["key"] is None and manifest.load(root).get(bundle["device"]).kind == "phone"
+    assert not (root / phones.INVITATION).exists()
+
+
+async def test_phone_reports_a_busy_invitation_without_consuming_another_code(home):
+    node, _ = home
+    phone = Phone(node)
+    invitation = pairing.Invitation(None, None)
+    async with TestServer(invitation.app(), host="127.0.0.1") as server:
+        path = node.me.root / phones.INVITATION
+        path.write_text(json.dumps({"port": server.port}))
+        status, answer = await phone.call("POST", "/pair/reveal", json={})
+        assert status == 409 and answer["error"]["type"] == "closed"
+        commit = {"commitment": base64.b64encode(secrets.token_bytes(32)).decode()}
+        assert (await phone.call("POST", "/pair/commit", json=commit))[0] == 200
+        status, answer = await phone.call("POST", "/pair/commit", json=commit)
+        assert status == 409 and answer["error"]["type"] == "in_use"

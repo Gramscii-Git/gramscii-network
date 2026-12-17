@@ -1,0 +1,7 @@
+{
+  "start": "Start this computer first (`gramscii-network start`) to create both phone certificates.",
+  "unavailable": "No certified private address. Check the network and subnets, then restart this agent.",
+  "intro": "Add a phone to {network!r} on the same local network. Keep the computer running.\nCompare this SHA-256 fingerprint before trusting the certificate:\n{fingerprint}",
+  "link": "Open {setup} to install the certificate. The app is at {app}",
+  "invite": "When the certificate is trusted, run `gramscii-network invite` here and open the app on the phone."
+}

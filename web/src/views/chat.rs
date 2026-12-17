@@ -5,6 +5,7 @@ use leptos::task::spawn_local;
 use serde_json::json;
 
 use crate::door::{self, Session};
+use crate::labels::TEXT;
 
 #[derive(Clone)]
 struct Turn {
@@ -22,7 +23,7 @@ pub fn Chat(session: RwSignal<Option<Session>>, models: ReadSignal<Vec<String>>)
     let model = move || {
         let offered = models.get();
         let picked = chosen.get();
-        if offered.contains(&picked) { Some(picked) } else { offered.first().cloned() }
+        if picked.is_empty() { offered.first().cloned() } else { offered.contains(&picked).then_some(picked) }
     };
     let send = move |_| {
         let (Some(current), Some(model)) = (session.get_untracked(), model()) else { return };
@@ -30,7 +31,8 @@ pub fn Chat(session: RwSignal<Option<Session>>, models: ReadSignal<Vec<String>>)
         if words.is_empty() {
             return;
         }
-        set_turns.update(|turns| turns.push(Turn { asks: true, text: words }));
+        set_chosen.set(model.clone());
+        set_turns.update(|turns| turns.push(Turn { asks: true, text: words.clone() }));
         let messages: Vec<_> = turns
             .get_untracked()
             .iter()
@@ -51,21 +53,31 @@ pub fn Chat(session: RwSignal<Option<Session>>, models: ReadSignal<Vec<String>>)
             .await;
             if let Err(refusal) = answer {
                 set_turns.update(|turns| {
-                    turns.pop();
+                    turns.truncate(turns.len() - 2);
                 });
+                set_draft.set(words);
                 set_problem.set(Some(refusal));
             }
             set_busy.set(false);
         });
     };
+    let reset = move |_| {
+        set_turns.set(Vec::new());
+        set_chosen.set(String::new());
+        set_problem.set(None);
+        set_draft.set(String::new());
+    };
     view! {
         <section class="chat">
-            <h2>"Ask the network"</h2>
-            {move || if models.get().is_empty() {
-                view! { <p>"No device of the network can answer now: add a model on a computer."</p> }.into_any()
+            <div class="row"><h2>{TEXT.chat}</h2>
+                <button class="reset" disabled=busy on:click=reset>{TEXT.new_chat}</button>
+            </div>
+            {move || if model().is_none() {
+                view! { <p>{if !chosen.get().is_empty() { TEXT.model_gone } else if session.get().is_none() { TEXT.connecting } else { TEXT.none }}</p> }.into_any()
             } else {
                 view! {
-                    <select on:change:target=move |event| set_chosen.set(event.target().value())>
+                    <select aria-label=TEXT.model disabled=move || !turns.get().is_empty()
+                        on:change:target=move |event| set_chosen.set(event.target().value())>
                         {move || models.get().into_iter().map(|name| {
                             let selected = model() == Some(name.clone());
                             let value = name.clone();
@@ -74,19 +86,17 @@ pub fn Chat(session: RwSignal<Option<Session>>, models: ReadSignal<Vec<String>>)
                     </select>
                 }.into_any()
             }}
-            <ol>
+            <ol aria-live="polite">
                 {move || turns.get().into_iter().map(|turn| view! {
                     <li class:asks=turn.asks>{turn.text}</li>
                 }).collect_view()}
             </ol>
-            {move || problem.get().map(|problem| view! { <p class="problem">{problem}</p> })}
-            <textarea
-                rows="3"
-                placeholder="Write to the model"
-                prop:value=draft
-                on:input:target=move |event| set_draft.set(event.target().value())
-            ></textarea>
-            <button disabled=move || busy.get() || model().is_none() on:click=send>"Send"</button>
+            {move || problem.get().map(|problem| view! { <p class="problem" role="alert">{problem}</p> })}
+            <div class="compose">
+                <textarea rows="2" placeholder=TEXT.message aria-label=TEXT.message disabled=busy prop:value=draft
+                    on:input:target=move |event| set_draft.set(event.target().value())></textarea>
+                <button disabled=move || busy.get() || session.get().is_none() || model().is_none() || draft.get().trim().is_empty() on:click=send>{TEXT.send}</button>
+            </div>
         </section>
     }
 }

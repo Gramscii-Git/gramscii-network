@@ -2,15 +2,20 @@
 
 import asyncio
 import datetime
+import fcntl
 import json
 import logging
 import logging.handlers
 import secrets
-import socket
+import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import AsyncExitStack
+from pathlib import Path
+from string import Formatter
 
+import segno
 from aiohttp import ClientSession, web
 from zeroconf import IPVersion
 
@@ -61,11 +66,6 @@ def here(root) -> tuple[hardware.Hardware, Device, Files]:
     return machine, own, files
 
 
-def _for_phones() -> str:
-    """The address a phone opens: the first of this device's that its certificate for phones vouches for."""
-    return next((address for address in addresses() if identity.private(address)), "<this address>")
-
-
 def _when(moment: str) -> str:
     """A manifest's UTC moment in this device's local time."""
     utc = datetime.datetime.strptime(moment, manifest.MOMENT).replace(tzinfo=datetime.UTC)
@@ -107,7 +107,9 @@ WITHOUT_SERVER = (
 ANSWERS = "Every device of the network reads the requests it answers: let in only devices you trust with them."
 
 
-async def invite(guest: bool = False, knock: str | None = None, knocker: str | None = None, *, dialog=None) -> None:
+async def invite(
+    guest: bool = False, knock: str | None = None, knocker: str | None = None, *, dialog=None, phone_only: bool = False
+) -> None:
     """Opens an invitation for one device: for any that runs `join` within its window, or, given a knock, for the
     computer that knocked, which joins it by itself."""
     root = identity.home()
@@ -118,12 +120,13 @@ async def invite(guest: bool = False, knock: str | None = None, knocker: str | N
         raise SystemExit("With a server only the server holds the network's key: every computer joins as a guest.")
     settled(me)
     settings = identity.settings(root)
-    name = hardware.machine_name()
     server = (
         {"device": me.device, "addresses": addresses(), "port": settings.peer_port} if me.role == "server" else None
     )
 
     async def confirm(digits: str, request: dict) -> bool:
+        if phone_only and request["kind"] != "phone":
+            return False
         if dialog is not None:
             return await dialog.confirm(digits, request["name"], request["kind"], knocker)
         print(f"\nThe {request['kind']} {request['name']!r} asks to join and shows a code.")
@@ -137,41 +140,54 @@ async def invite(guest: bool = False, knock: str | None = None, knocker: str | N
         return answer.strip().lower() in ("y", "yes")
 
     invitation = pairing.Invitation(lambda request: manifest.welcome(me, request, server, guest), confirm)
+    with (root / "invitation.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(
+                "An invitation is already open on this computer. Close it before opening another."
+            ) from None
+        await _offer(me, invitation, phone_only, dialog, knock, knocker)
+
+
+async def _offer(me, invitation, phone_only, dialog, knock, knocker):
     runner = web.AppRunner(invitation.app(), access_log=None)
-    await runner.setup()
-    listener = socket.socket()
-    listener.bind(("0.0.0.0", 0))
-    port = listener.getsockname()[1]
-    await web.SockSite(runner, listener).start()
-    properties = {"name": name, "network_name": me.network}
-    if knock is not None:
-        properties["for"] = knock  # the knock this invitation answers: that computer takes it without asking
-    announcer = Announcer(pairing.SERVICE, me.device, port, properties, None, lambda device, seen: None)
-    await announcer.start()
-    identity.store(root / phones.INVITATION, json.dumps({"port": port}).encode(), secret=False)
-    here = (addresses() or ["<this address>"])[0]
-    if knock is not None:
-        print(f"Letting {knocker!r} into {me.network!r}: it takes the invitation by itself and shows a code...")
-    else:
-        print(
-            f"Invitation to {me.network!r} open for {pairing.WINDOW // 60} minutes: run `gramscii-network join` on"
-            " the new computer. Where devices cannot find each other, run"
-            f" `gramscii-network join --address {here}:{port}`. On a phone, open"
-            f" https://{_for_phones()}:{settings.phone_port} (`gramscii-network phone` shows the first steps)."
-        )
-    try:
-        paired = await asyncio.wait_for(invitation.done, pairing.WINDOW)
+    async with AsyncExitStack() as stack:
+        await runner.setup()
+        stack.push_async_callback(runner.cleanup)
+        await web.TCPSite(runner, "127.0.0.1" if phone_only else "0.0.0.0", 0).start()
+        port = runner.addresses[0][1]
+        if not phone_only:
+            properties = {"name": hardware.machine_name(), "network_name": me.network}
+            if knock is not None:
+                properties["for"] = knock
+            announcer = Announcer(pairing.SERVICE, me.device, port, properties, None, lambda device, seen: None)
+            stack.push_async_callback(announcer.stop)
+            await announcer.start()
+        path = me.root / phones.INVITATION
+        stack.callback(path.unlink, missing_ok=True)
+        identity.store(path, json.dumps({"port": port}).encode(), secret=False)
+        if phone_only:
+            dialog.emit({"phoneReady": pairing.WINDOW})
+        elif knock is not None:
+            print(f"Letting {knocker!r} into {me.network!r}: it takes the invitation by itself and shows a code...")
+        else:
+            here = (addresses() or ["<this address>"])[0]
+            print(
+                f"Invitation to {me.network!r} open for {pairing.WINDOW // 60} minutes: run `gramscii-network join` on"
+                " the new computer. Where devices cannot find each other, run"
+                f" `gramscii-network join --address {here}:{port}`. For phones, run `gramscii-network phone` here."
+            )
+        try:
+            paired = await asyncio.wait_for(invitation.done, pairing.WINDOW)
+        except TimeoutError:
+            if dialog is not None:
+                raise ValueError("Invitation expired. No device joined.") from None
+            print("The invitation expired: no device was added.")
+            return
         if dialog is not None and not paired:
             raise ValueError("Pairing declined. No device joined.")
         print("Device paired." if paired else "Pairing refused: no device was added.")
-    except TimeoutError:
-        if dialog is not None:
-            raise ValueError("Invitation expired. No device joined.") from None
-        print("The invitation expired: no device was added.")
-    finally:
-        (root / phones.INVITATION).unlink(missing_ok=True)
-        await announcer.stop()
-        await runner.cleanup()
 
 
 async def admit(named: str | None, guest: bool = False, *, dialog=None) -> None:
@@ -322,22 +338,45 @@ def server(args) -> None:
     )
 
 
+def _phone_labels() -> dict[str, str]:
+    labels = json.loads(Path(__file__).with_name("phone.en.json").read_text())
+    fields = {
+        "start": set(),
+        "unavailable": set(),
+        "intro": {"network", "fingerprint"},
+        "link": {"setup", "app"},
+        "invite": set(),
+    }
+    if not isinstance(labels, dict) or labels.keys() != fields.keys():
+        raise ValueError("Invalid phone command labels")
+    for key, expected in fields.items():
+        text = labels[key]
+        if (
+            not isinstance(text, str)
+            or not text.strip()
+            or {name for _, name, _, _ in Formatter().parse(text) if name is not None} != expected
+        ):
+            raise ValueError(f"Invalid phone command label {key}")
+    return labels
+
+
 def phone(args) -> None:
     root = identity.home()
     me = identity.load(root)
     if not me.invites:
         raise _keyless(me, "phones join through a computer that holds the network's key: run this")
-    if not (root / "phones.pem").exists():
-        raise SystemExit(
-            "Start this computer first (`gramscii-network start`): it makes the certificate phones install."
-        )
-    settings = identity.settings(root)
-    here = _for_phones()
-    print(f"To add a phone to {me.network!r}, with this computer running (`gramscii-network start`):")
-    print(f"1. On the phone, open http://{here}:{settings.certificate_port} and install this computer's certificate.")
-    print("   Before trusting it, check that its SHA-256 fingerprint, in its details on the phone, is:")
-    print(f"   {phones.fingerprint(root)}")
-    print(f"2. Run `gramscii-network invite` here, open https://{here}:{settings.phone_port} on the phone, and pair.")
+    labels = _phone_labels()
+    if not all((root / file).is_file() for file in ("phones.pem", "browser.pem")):
+        raise SystemExit(labels["start"])
+    links = phones.setup_links(root, identity.settings(root))
+    if not links:
+        raise SystemExit(labels["unavailable"])
+    print(labels["intro"].format(network=me.network, fingerprint=phones.fingerprint(root)))
+    for link in links:
+        print(labels["link"].format(**link))
+        if sys.stdout.isatty():
+            segno.make_qr(link["setup"]).terminal(compact=True)
+    print(labels["invite"])
 
 
 def devices(args) -> None:

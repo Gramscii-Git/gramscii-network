@@ -6,7 +6,7 @@ from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout
 
-from .. import __version__, catalogue, hardware, hub, identity, manifest, peers
+from .. import __version__, catalogue, hardware, hub, identity, manifest, peers, phones
 from ..cli import network
 from ..cli.models import _editable
 from ..cli.setup import local_device
@@ -184,6 +184,18 @@ class Workspace:
                 paused.unlink(missing_ok=True)
             else:
                 raise ValueError("Choose whether to pause sharing.")
+        elif action == "phone":
+            if not state["invites"]:
+                raise ValueError("Only a computer that can invite devices can pair a phone.")
+            links = phones.setup_links(root, identity.settings(root))
+            if not links:
+                self.emit({"noPhoneAddress": True})
+                return
+            for link in links:
+                link["codes"] = {key: phones.qr_rows(link[key]) for key in ("setup", "app")}
+            if await self.ask({"phoneSetup": links, "fingerprint": phones.fingerprint(root)}) is not True:
+                raise ValueError("Phone invitation not confirmed.")
+            await network.invite(dialog=self, phone_only=True)
         elif action in ("invite", "admit"):
             guest = command["guest"]
             if type(guest) is not bool:

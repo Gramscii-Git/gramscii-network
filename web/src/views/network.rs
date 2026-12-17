@@ -9,13 +9,14 @@ use serde_json::Value;
 
 use crate::capacity::{self, Capacity};
 use crate::door::{self, Refusal, Session};
+use crate::labels::TEXT;
 use crate::phone::Phone;
 use crate::views::chat::Chat;
 
 const EVERY: Duration = Duration::from_secs(20); // how often the phone reports itself and reads the network again
 
 fn gb(bytes: Option<u64>) -> String {
-    bytes.map_or("unknown".to_string(), |bytes| format!("{:.1} GB", bytes as f64 / 1e9))
+    bytes.map_or(TEXT.unknown.to_string(), |bytes| format!("{:.1} GB", bytes as f64 / 1e9))
 }
 
 /// Reports this phone and reads the network and its models. A session the computer no longer knows, as after it
@@ -72,28 +73,41 @@ pub fn Network(phone: Phone, set_phone: WriteSignal<Option<Phone>>) -> impl Into
                         set_network.set(seen);
                         set_problem.set(None);
                     }
-                    Err(refusal) => set_problem.set(Some(refusal)),
+                    Err(refusal) => {
+                        session.set(None);
+                        set_problem.set(Some(refusal));
+                    }
                 }
             });
         }
     };
     refresh();
-    set_interval(refresh, EVERY);
+    let interval = set_interval_with_handle(refresh, EVERY).expect("Cannot schedule phone reports");
+    on_cleanup(move || interval.clear());
+    let (removing, set_removing) = signal(false);
     let forget = move |_| {
-        Phone::forget();
-        set_phone.set(None);
+        set_removing.set(true);
+        spawn_local(async move {
+            match Phone::forget().await {
+                Ok(()) => set_phone.set(None),
+                Err(message) => {
+                    set_problem.set(Some(Refusal { kind: "no_key".into(), message: message.into() }));
+                    set_removing.set(false);
+                }
+            }
+        });
     };
     let computers = move || {
         let devices = network.get()["devices"].as_array().cloned().unwrap_or_default();
         devices.into_iter().map(|device| {
             let ready: Vec<&str> = device["ready"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            let ready = if ready.is_empty() { "nothing yet".to_string() } else { ready.join(", ") };
-            let lends = if device["lending"].as_bool().unwrap_or(false) { "lends" } else { "does not lend now" };
+            let ready = if ready.is_empty() { TEXT.empty.to_string() } else { ready.join(", ") };
+            let lends = if device["lending"].as_bool().unwrap_or(false) { TEXT.sharing } else { TEXT.paused };
             view! {
                 <li>
                     <strong>{device["name"].as_str().unwrap_or("?").to_string()}</strong>
-                    <span>{format!("{}, {} for models, {lends}", device["accelerator"].as_str().unwrap_or("?"), gb(device["memory"].as_u64()))}</span>
-                    <span>{format!("ready: {ready}")}</span>
+                    <span>{format!("{} · {} · {lends}", device["accelerator"].as_str().unwrap_or("?"), gb(device["memory"].as_u64()))}</span>
+                    <span>{format!("{} · {ready}",TEXT.ready)}</span>
                 </li>
             }
         }).collect_view()
@@ -109,46 +123,39 @@ pub fn Network(phone: Phone, set_phone: WriteSignal<Option<Phone>>) -> impl Into
     let title = phone.network.clone();
     view! {
         <main class="network">
-            <header>
-                <h1>{title}</h1>
-                <p>{name}</p>
+            <header><strong>{TEXT.brand}</strong>
+                <span class="badge" class:offline=move || problem.get().is_some()>
+                    {move || if problem.get().is_some() { TEXT.offline } else if network.get().is_null() { TEXT.connecting } else { TEXT.online }}
+                </span>
             </header>
+            <div class="intro"><small>{name}</small><h1>{title}</h1></div>
             {move || problem.get().map(|problem| {
-                // Only a phone the network no longer admits, or whose browser lost its key, has a reason to forget it;
-                // any other refusal passes.
                 let refused = problem.kind == "not_admitted" || problem.kind == "no_key";
                 view! {
-                    <section class="problem">
+                    <section class="problem" role="alert">
                         <p>{problem.message}</p>
-                        <Show when=move || refused>
-                            <button on:click=forget>"Forget this network and pair again"</button>
-                        </Show>
+                        <Show when=move || refused><button disabled=removing on:click=forget>{TEXT.forget}</button></Show>
                     </section>
                 }
             })}
-            <section>
-                <h2>"Computers"</h2>
-                <ul>{computers}</ul>
-            </section>
-            <section>
-                <h2>"Phones online"</h2>
-                <ul>{phones}</ul>
-            </section>
-            <section>
-                <h2>"This phone could hold"</h2>
+            <Chat session models/>
+            <details>
+                <summary>{TEXT.details}</summary>
+                <h2>{TEXT.computers}</h2><ul>{computers}</ul>
+                <h2>{TEXT.phones}</h2><ul>{phones}</ul>
+                <h2>{TEXT.capacity}</h2>
                 {move || match measured.get() {
-                    None => view! { <p>"Measuring..."</p> }.into_any(),
+                    None => view! { <p>{TEXT.measuring}</p> }.into_any(),
                     Some(held) => view! {
                         <ul>
-                            <li>{format!("Storage for this page: {}", gb(held.storage))}</li>
-                            <li>{format!("Memory: {}", held.memory.map_or("not told".to_string(), |gb| format!("about {gb} GB")))}</li>
-                            <li>{format!("Memory for a model in the browser: {}", gb(held.wasm_memory))}</li>
-                            <li>{format!("GPU in the browser: {}", held.gpu.clone().unwrap_or("none".to_string()))}</li>
+                            <li>{TEXT.disk}<span>{gb(held.storage)}</span></li>
+                            <li>{TEXT.memory}<span>{held.memory.map_or(TEXT.unknown.to_string(), |gb| format!("{gb} GB"))}</span></li>
+                            <li>{TEXT.wasm}<span>{gb(held.wasm_memory)}</span></li>
+                            <li>{TEXT.gpu}<span>{held.gpu.unwrap_or_else(||TEXT.unknown.to_string())}</span></li>
                         </ul>
                     }.into_any(),
                 }}
-            </section>
-            <Chat session models/>
+            </details>
         </main>
     }
 }

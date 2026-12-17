@@ -11,7 +11,7 @@ import textwrap
 import pytest
 from conftest import STAND_IN
 
-from gramscii_network import catalogue, cli, hardware, hub, identity, manifest
+from gramscii_network import catalogue, cli, hardware, hub, identity, manifest, phones
 
 
 def run(monkeypatch, *words: str) -> None:
@@ -51,12 +51,20 @@ def test_phone_asks_to_start_the_computer_before_it_has_a_certificate_for_phones
 def test_phone_sends_the_phone_to_an_address_its_certificate_vouches_for(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("GRAMSCII_NETWORK_HOME", str(tmp_path / "home"))
     run(monkeypatch, "create", "casa")
-    identity.phone_authority(identity.load(tmp_path / "home"))  # as the computer's first start makes it
-    monkeypatch.setattr(
-        cli.network, "addresses", lambda subnets=(): ["100.101.102.103", "192.168.1.5"]
-    )  # a VPN's first
+    root = tmp_path / "home"
+    me = identity.load(root)
+    certificate = identity.browser_certificate(me, ["100.101.102.103", "192.168.1.5", "192.168.1.6"])
+    with pytest.raises(SystemExit, match="Start this computer first"):
+        run(monkeypatch, "phone")
+    (root / "browser.pem").write_text(certificate)
+    monkeypatch.setattr(phones, "addresses", lambda subnets: ["100.101.102.103", "192.168.1.7"])
+    with pytest.raises(SystemExit, match="No certified private address"):
+        run(monkeypatch, "phone")
+    monkeypatch.setattr(phones, "addresses", lambda subnets: ["100.101.102.103", "192.168.1.7", "192.168.1.5"])
     run(monkeypatch, "phone")
     printed = capsys.readouterr().out
+    assert phones.fingerprint(root) in printed
+    assert "192.168.1.6" not in printed and "192.168.1.7" not in printed
     assert "http://192.168.1.5:8473" in printed and "https://192.168.1.5:8472" in printed and "100.101" not in printed
 
 

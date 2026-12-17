@@ -53,6 +53,7 @@ class Invitation:
         self.key = X25519PrivateKey.generate()
         self.commitment: bytes | None = None
         self.done = asyncio.get_running_loop().create_future()
+        self.revealing = False
 
     def app(self) -> web.Application:
         app = web.Application(middlewares=[contained])
@@ -65,24 +66,38 @@ class Invitation:
             self.done.set_result(paired)
 
     async def _commit(self, request: web.Request) -> web.Response:
-        if self.commitment is not None:
-            return web.json_response({"error": "this invitation is already in use"}, status=409)
         try:
             commitment = _unb64((await request.json())["commitment"])
         except (ValueError, KeyError, TypeError, AttributeError):
             return web.json_response({"error": "the commitment is not read"}, status=400)
         if len(commitment) != 32:
             return web.json_response({"error": "bad commitment"}, status=400)
+        if self.commitment is not None or self.done.done():
+            return web.json_response({"error": "this invitation is already in use"}, status=409)
         self.commitment = commitment
         return web.json_response({"public": _b64(_public(self.key))})
 
     async def _reveal(self, request: web.Request) -> web.Response:
-        if self.commitment is None or self.done.done():
+        if self.commitment is None or self.done.done() or self.revealing:
             return web.json_response({"error": "no pairing in progress"}, status=409)
+        self.revealing = True
         try:
             return await self._paired(request)
         finally:
             self._finish(False)  # whatever went wrong, the invitation closes: it admits one device, once
+
+    async def _approved(self, digits: str, wanted: dict) -> bool:
+        """Closing the invitation ends a pending decision before the listener shuts down."""
+        if self.done.done():
+            return False
+        decision = asyncio.ensure_future(self.confirm(digits, wanted))
+        try:
+            await asyncio.wait((self.done, decision), return_when=asyncio.FIRST_COMPLETED)
+            return not self.done.done() and decision.result()
+        finally:
+            if not decision.done():
+                decision.cancel()
+                await asyncio.gather(decision, return_exceptions=True)
 
     async def _paired(self, request: web.Request) -> web.Response:
         try:
@@ -101,7 +116,7 @@ class Invitation:
             return web.json_response({"error": f"the request is not valid: {refusal}"}, status=400)
         transcript = self.commitment + _public(self.key) + other
         key, digits = _agree(self.key, other, transcript)
-        if not await self.confirm(digits, wanted):
+        if not await self._approved(digits, wanted):
             return web.json_response({"error": "refused on the other device"}, status=403)
         bundle = self.bundle(wanted)
         sealed_nonce = os.urandom(12)

@@ -40,11 +40,6 @@ export async function publicDer(pair) {
   return new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
 }
 
-// A key kept as a JSON Web Key by an earlier version, made non-extractable.
-export async function imported(jwk) {
-  return crypto.subtle.importKey("jwk", jwk, CURVE, false, ["sign"]);
-}
-
 export async function keep(privateKey) {
   await within("readwrite", (store) => store.put(privateKey, PHONE));
 }

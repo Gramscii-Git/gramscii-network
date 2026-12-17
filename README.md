@@ -1,6 +1,6 @@
 # Gramscii Network
 
-**Version 0.10.4** · MIT license · Python 3.12+ · macOS and Linux
+**Version 0.10.5** · MIT license · Python 3.12+ · macOS and Linux
 
 The computers of a home, a studio or a company pool their local AI models over their private network.
 
@@ -297,12 +297,11 @@ In step 3 the workstation also takes copies of the embedding and small chat mode
 - **A phone's key lives in its browser** and never leaves it, not even to the web app: the browser makes it with
   WebCrypto as a key that cannot be extracted, keeps it in the page's IndexedDB, and only signs with it. What pairing
   gave, the phone's id, name and network, is in the page's storage beside it. A script running in the page could
-  still have the browser sign until it is closed, but could not carry the key away. A phone paired by an earlier
-  version moves its key into the browser at its first signature, and the key's bytes leave the page's storage; one
-  whose browser lost the key offers to forget the network and pair again.
+  still have the browser sign until it is closed, but could not carry the key away. If the browser loses the private key,
+  forget the network and pair again. The app only signs with a key in IndexedDB.
 - **A phone trusts the certificate it installs on the strength of its fingerprint.** The page hands it out over
   plain HTTP, because the phone trusts nothing of the network yet: someone on the same network could hand out
-  another, and only the comparison of the fingerprint with the one the computer printed tells them apart.
+  another, and only a comparison with the fingerprint on the computer tells them apart.
 - **The certificate a phone installs** is its computer's own, not the network's key, and it cannot vouch for a site
   on the internet. Whoever stole its key from that computer could still pass for a server on a private address of
   the network the phone is on. When that computer leaves the network, remove its certificate from the phones.
@@ -353,21 +352,31 @@ The manifest is the list of the devices the network admits. Every device holds a
 A phone joins with its browser: a computer of the network that can invite serves it a web app, written in Rust and
 compiled to WebAssembly. Nothing is installed from a store. In a network with a server, that computer is the server.
 
-- **Once: the computer's certificate for phones.** The app is served over HTTPS, with a certificate the phone does
-  not trust until it installs the computer's certificate for phones. That certificate is the computer's own: its key
-  never leaves the computer and is not the network's key. Its name constraints let it vouch only for the network's
-  device names and for private addresses, never for a site on the internet. `gramscii-network phone` prints the
-  address of a plain page that hands it out, and its SHA-256 fingerprint. On the phone, open the page, install the
-  certificate, and trust it only if the fingerprint in its details is the one the computer printed:
-  - iPhone: allow the download, install it in Settings, General, VPN and device management, then turn on full trust
-    in General, About, Certificate trust settings;
-  - Android: Settings, Security, Encryption and credentials, Install a certificate, CA certificate.
+1. In [Studio](#studio), choose **Connect a phone** on the computer that will serve it. Keep both devices
+   on the same local network. If Studio lists several addresses, choose the one the phone can reach.
+   Scan the first QR code or type the address beneath it. The guide opens over HTTP.
+2. **Check the certificate once for this computer.** Download it and compare its SHA-256 fingerprint in
+   the phone's certificate details with all 32 bytes shown on the computer. Stop if they differ. The guide
+   alone cannot establish trust. The certificate belongs to this computer and its key stays here.
+   - On iPhone, allow the profile download in Safari and install it in Settings → General → VPN & Device
+     Management. Enable full trust for the verified certificate in General → About → Certificate Trust Settings.
+   - On Android, find Install a certificate in Settings, choose CA certificate and select the downloaded file.
+     Menu names vary by device.
+3. Choose **Open invitation** in Studio. The three minutes start here. This invitation accepts one phone
+   through the HTTPS app. It listens on loopback and is never announced to computers. Open **Open Gramscii**
+   in the guide or scan the second QR code. Never bypass a certificate warning.
+4. Name the phone and choose **Show pairing code**. Compare all six digits on both screens. Only choose
+   **Codes match** on the computer if they agree. Save the HTTPS address in the same browser for later visits.
 
-  The phone door's own certificate names only the computer's private addresses: a VPN's address or a public one,
-  outside what the certificate for phones may vouch for, would make the phone refuse it whole. `invite` and `phone`
-  show a private address.
-- **Pairing.** Run `gramscii-network invite` on the computer, open `https://<computer>:8472` on the phone, give the
-  phone a name and compare the six digits, as for a computer. The manifest declares it as a `phone`.
+From a terminal, `gramscii-network phone` prints the fingerprint and both addresses for each eligible interface.
+It draws a setup QR code in an interactive terminal. After verifying the certificate, run `gramscii-network invite`
+and open the HTTPS app. This general invitation also accepts computers. Only one invitation can be open at a time.
+
+Studio and the command list current private IPv4 addresses allowed by `subnets` and named by the HTTPS certificate.
+If none match after a network change, check the interface and restart the agent. If the app cannot reach the
+computer, check Wi-Fi, local network access and firewall rules. A closed invitation needs a new invitation.
+If another device is using one, let it finish or cancel it on the computer before opening another.
+
 - **A phone never holds the network's key,** with a server or without: it cannot invite or revoke. It keeps only its
   own P-256 key, made in the browser, which never leaves it.
 - **Each visit opens a session.** The phone signs a challenge from the computer with its key. The computer checks the
@@ -382,15 +391,16 @@ compiled to WebAssembly. Nothing is installed from a store. In a network with a 
   memory a page may take, and the GPU the browser offers. Models do not run on phones yet: these reports measure
   that next step.
 - **A phone uses the computer it paired with.** The browser keeps the phone's key for that page's address only:
-  clearing the site's data means pairing again.
+  clearing the site's data means pairing again. The conversation stays in memory. An interrupted or empty
+  reply leaves the question in the composer and stays out of the conversation sent on the next turn.
 - **A phone reaches only the phone door.** The door between computers refuses it, so a phone cannot lend, register
   with a server or hand over a network key.
 - **A new network key.** When a network without a server gets a new key, phones stay admitted and install nothing.
 
 ## Studio
 
-[Download Studio for Apple Silicon](https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.4/Gramscii-Network-0.10.4-macOS-arm64.zip)
-or [get the Linux launcher](https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.4/Gramscii-Network-0.10.4-Linux.tar.gz).
+[Download Studio for Apple Silicon](https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.5/Gramscii-Network-0.10.5-macOS-arm64.zip)
+or [get the Linux launcher](https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.5/Gramscii-Network-0.10.5-Linux.tar.gz).
 The interface is in English. On macOS unpack the ZIP and open Gramscii Network. The app has an ad hoc signature,
 without Apple notarization. Gatekeeper may block it. On Linux extract the archive and run
 `Gramscii-Network.sh` from its folder in a graphical session with a browser and systemd user services.
@@ -406,14 +416,16 @@ the window and stays up when it closes. Let any active requests finish before co
 2. **Invite** a trusted computer. A guest can use and share models. An administrator also receives the network
    key and can admit and revoke devices. On a network with a server, the server keeps the key. Compare the six
    digits on both screens. Refuse a mismatch. A name alone proves nothing about who is asking.
-3. On an empty catalogue, **Check fit** reads the header of Qwen3 0.6B Q8_0 and asks the running planner where
+3. **Connect a phone** opens the [certificate guide and pairing steps](#phones). Only computers that can
+   invite devices show this button.
+4. On an empty catalogue, **Check fit** reads the header of Qwen3 0.6B Q8_0 and asks the running planner where
    it fits. Check the estimated memory, file size and computers before adding it. The network follows its existing
    download settings. Use the [commands](#commands) to manage other models.
-4. **Chat** lists ready chat candidates, local first and then those on permitted lenders, by increasing estimated
+5. **Chat** lists ready chat candidates, local first and then those on permitted lenders, by increasing estimated
    memory in each group. Models explicitly configured for embeddings or reranking are excluded. The gateway picks
    the answering device. Messages stream into the window and are kept in memory for the conversation. The answering
    computer sees the messages. An interrupted response is marked incomplete and excluded from subsequent turns.
-5. **Pause sharing** stops this computer taking new work from other devices. Work already accepted finishes.
+6. **Pause sharing** stops this computer taking new work from other devices. Work already accepted finishes.
    The marker `sharing.paused` in the device folder persists through restarts. Resume removes it without changing
    the lending policy or model placement. The Mac menu shows the network counts and offers the same switch.
    Closing the Mac window keeps the menu available. Quit Studio ends the interface.
@@ -424,7 +436,7 @@ private. Only the local computer can manage its service from this window. The [p
 
 ## Install
 
-**Upgrade all computers together.** Version 0.10.4 uses protocol 8 for placement and file transfers. Computers
+**Upgrade all computers together.** Version 0.10.5 uses protocol 8 for placement and file transfers. Computers
 on different protocols exclude one another from the plan. Let work finish and stop the agents before a coordinated
 upgrade, including the server if the network has one.
 
@@ -462,7 +474,7 @@ cannot or when the help does not list the options it starts llama-server with.
 By hand, the package alone:
 
 ```bash
-uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.4/gramscii_network-0.10.4-py3-none-any.whl
+uv tool install https://github.com/Gramscii-Git/gramscii-network/releases/download/v0.10.5/gramscii_network-0.10.5-py3-none-any.whl
 gramscii-network setup                              # or the commands of the quick start
 ```
 
@@ -667,7 +679,8 @@ A setting that cannot be read stops the command, naming it.
 | `phones.pem`, `phones.key` | the certificate phones install and its key (mode 600), on a computer that serves phones |
 | `browser.pem` | the phone door's certificate, signed with `phones.key` at each start for this computer's private addresses |
 | `removed.json` | when this device first saw each removed model removed, so the day before their files go runs on across restarts |
-| `invitation.json` | the port of the open invitation, while `invite` runs, for phones to pair through the phone door |
+| `invitation.json` | the port the phone door uses while an invitation is open |
+| `invitation.lock` | exclusive access to invitations across Studio and the terminal |
 | `speed.json` | the pace of this device's last answers of each model, so its measured speed outlasts a restart |
 | `rekey.json` | the new network key still to hand over, while a revocation without a server runs, so `revoke --finish` can end one that stopped (mode 600) |
 | `settings.toml` | the settings above |
@@ -705,7 +718,7 @@ valid one it gets 401.
 | Request | Answer |
 |---|---|
 | `GET /` and the app's files | the web app |
-| `POST /pair/commit`, `POST /pair/reveal` | pairing, passed to the open invitation; 409 `closed` when there is none |
+| `POST /pair/commit`, `POST /pair/reveal` | pairing through the open invitation, with 409 `closed` or `in_use` and 403 `refused` |
 | `GET /phone/challenge` | a challenge, valid once for 60 seconds, signed by the computer, which keeps none |
 | `POST /phone/session` | `{device, challenge, signature}`, the signature ECDSA P-256 SHA-256 in DER and base64: a token for 12 hours |
 | `POST /phone/report` | what the phone could hold |
@@ -760,6 +773,9 @@ files with real sha256 digests. They cover:
   revocation, reports and the gateway, served by their computer only while it lends, the refusal at the door between
   computers, a certificate for phones that a site on the internet cannot use, and a phone door's certificate that a
   VPN's or a public address does not spoil;
+- phone setup with a misleading Host header, missing certificates, changing addresses, two QR codes,
+  an invitation opened only after confirmation, rejection of computers, competing invitations, a cancelled
+  decision, a busy or closed invitation, phone labels and distinct instructions for connection failures;
 - memory: one start at a time, a model still loading counted as in use, the owner's graphics card memory left;
 - the gateway passing a request on when a device has no memory, cannot load the model, declines or has every slot
   taken, queuing it in the first copy when none has a slot free, sending a conversation back to the device that
@@ -881,6 +897,8 @@ The code, one file for each job, under `src/gramscii_network/`:
 | `manifest.py` | the manifest: entries, signatures, merging, revocation, a new key |
 | `identity.py` | the network's key, this device's certificate and settings |
 | `pairing.py` | pairing with six digits |
+| `cli/phone.en.json` | the phone command's instructions |
+| `phone_setup.html`, `phone_setup.css` | the certificate guide and the link to the HTTPS app |
 | `phones.py` | the phone door: the web app, pairing for phones, sessions, reports, the certificate page |
 | `discovery.py` | announcements on the local network, and computers asking to join |
 | `desktop.py` | notifications on the owner's screen, a bounded number an hour |
@@ -897,13 +915,14 @@ The phone app, under `web/src/`:
 
 | File | Job |
 |---|---|
+| `labels.rs` | reads the interface text bundled from `web/en.json` |
 | `pairing.rs` | pairing, the same as `pairing.py` |
 | `phone.rs` | the phone's own key, kept by the browser, and its signature turned into the DER the phone door verifies |
 | `door.rs` | requests to the phone door, sessions, answers read as they stream |
 | `capacity.rs` | what the phone could hold, measured in the browser |
 | `views/` | the screens: pairing, the network, the conversation with a model |
 
-Beside them, `web/main.js` starts the app and `web/key.js` holds the phone's key in WebCrypto and IndexedDB.
+Beside them, `web/index.html` and `web/style.css` present the startup steps, `web/main.js` starts the app and `web/key.js` holds the phone's key in WebCrypto and IndexedDB.
 
 ## License
 

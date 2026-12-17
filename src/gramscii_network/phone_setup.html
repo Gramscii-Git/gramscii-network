@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Connect to $network · Gramscii Network</title>
+  <link rel="stylesheet" href="/phone_setup.css">
+</head>
+<body>
+<main>
+  <header><span aria-hidden="true">✳</span> gramscii <b>network</b></header>
+  <small>PHONE SETUP &nbsp; / &nbsp; $network</small>
+  <h1>One computer.<br><em>Your phone.</em></h1>
+  <p>Stay on the same Wi-Fi and keep this page open while you visit Settings.</p>
+  <section>
+    <h2>Get the certificate</h2>
+    <p>Download it once for this computer. Compare its SHA-256 fingerprint in Settings with the one on the computer before trusting it.</p>
+    <a class="action" href="/gramscii-network.crt">Download certificate <span aria-hidden="true">↓</span></a>
+    <details><summary>View SHA-256 fingerprint</summary><code>$fingerprint</code>
+      <p>Use Studio or <b>gramscii-network phone</b> as your trusted reference. Stop if the values differ.</p>
+    </details>
+  </section>
+  <section>
+    <h2>Enable trust</h2>
+    <details name="platform"><summary>iPhone</summary>
+      <ol><li>Allow the download in Safari. Open Settings → General → VPN &amp; Device Management and install the profile.</li>
+      <li>Go to General → About → Certificate Trust Settings. Enable full trust for the verified certificate.</li></ol>
+    </details>
+    <details name="platform"><summary>Android</summary>
+      <p>In Settings, search for “Install a certificate”. Choose CA certificate, select the downloaded file and verify its fingerprint. Menu names vary by device.</p>
+    </details>
+  </section>
+  <section>
+    <h2>Connect securely</h2>
+    <p>On your computer, select <b>Open invitation</b> in Studio or run <b>gramscii-network invite</b>. Open the app and compare the six digits on both screens.</p>
+    <a class="action" href="$app">Open Gramscii <span aria-hidden="true">↗</span></a>
+    <details><summary>App won’t open?</summary>
+      <p>Certificate warning? Stop and check full trust and the fingerprint. Never bypass a warning.</p>
+      <p>Page unreachable? Check Wi-Fi, local network access and the computer’s firewall. Confirm the app address in Studio.</p><code>$app</code>
+    </details>
+  </section>
+</main>
+</body></html>

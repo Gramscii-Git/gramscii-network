@@ -57,5 +57,18 @@
   "modelOne": "{n} ready model",
   "modelMany": "{n} ready models",
   "requestOne": "{n} active request",
-  "requestMany": "{n} active requests"
+  "requestMany": "{n} active requests",
+  "phoneTitle": "Connect a phone",
+  "phoneSetup": "01  /  CERTIFICATE",
+  "phoneApp": "02  /  PAIRING",
+  "phoneStart": "Scan on the same Wi-Fi. Compare the certificate’s SHA-256 fingerprint in Settings with the one below before trusting it.",
+  "phoneTrust": "On iPhone, enable full trust in Settings → General → About → Certificate Trust Settings. Already trusted? Open the invitation.",
+  "phoneLaunch": "Open invitation",
+  "phoneWaiting": "Invitation open · {minutes} min",
+  "phoneScan": "Open the app from the guide or scan this code. Enter a name, then compare the six digits here.",
+  "phoneHelp": "If the browser shows a certificate warning, stop and check the fingerprint and trust settings.",
+  "phoneUnavailable": "No private address matches the running service’s certificate. Check Wi-Fi and allowed subnets, then restart the network service.",
+  "phoneLoading": "Preparing phone setup…",
+  "phoneQR": "QR code for {url}",
+  "phoneOpening": "Opening invitation…"
 }

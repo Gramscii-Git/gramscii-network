@@ -8,6 +8,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{ReadableStreamDefaultReader, Request, RequestInit, Response};
 
+use crate::labels::TEXT;
 use crate::phone::Phone;
 
 /// A session: what every /phone/ request carries.
@@ -63,9 +64,7 @@ async fn send(method: &str, path: &str, body: Option<&Value>, session: Option<&S
         headers.set("Authorization", &format!("Bearer {}", session.token)).map_err(refusal)?;
     }
     let window = web_sys::window().ok_or("no window")?;
-    let answer = JsFuture::from(window.fetch_with_request(&request))
-        .await
-        .map_err(|_| "the computer does not answer: is gramscii-network running on it?".to_string())?;
+    let answer = JsFuture::from(window.fetch_with_request(&request)).await.map_err(|_| TEXT.unreachable.to_string())?;
     Ok(answer.unchecked_into())
 }
 
@@ -87,9 +86,7 @@ pub async fn open(phone: &Phone) -> Result<Session, Refusal> {
     let challenge = call("GET", "/phone/challenge", None, None).await?;
     let challenge = challenge["challenge"].as_str().ok_or("no challenge".to_string())?.to_string();
     let bytes = STANDARD.decode(&challenge).map_err(|_| "the challenge is not base64".to_string())?;
-    let signature = phone.sign(&bytes).await.map_err(|message| {
-        Refusal::new(if message == crate::phone::LOST { "no_key" } else { "browser" }, message)
-    })?;
+    let signature = phone.sign(&bytes).await?.ok_or_else(|| Refusal::new("no_key", TEXT.lost))?;
     let signed = json!({"device": phone.device, "challenge": challenge, "signature": signature});
     let answer = call("POST", "/phone/session", Some(&signed), None).await?;
     Ok(Session { token: answer["token"].as_str().ok_or("no token".to_string())?.to_string() })
@@ -105,11 +102,12 @@ pub async fn chat(session: &Session, model: &str, messages: &Value, mut piece: i
     }
     let reader: ReadableStreamDefaultReader =
         response.body().ok_or("the answer has no body")?.get_reader().unchecked_into();
+    let mut written = false;
     let mut pending: Vec<u8> = Vec::new();
     loop {
         let chunk = JsFuture::from(reader.read()).await.map_err(refusal)?;
         if js_sys::Reflect::get(&chunk, &"done".into()).map_err(refusal)?.is_truthy() {
-            return Ok(());
+            return Err(TEXT.interrupted.into());
         }
         let value = js_sys::Reflect::get(&chunk, &"value".into()).map_err(refusal)?;
         pending.extend(js_sys::Uint8Array::new(&value).to_vec());
@@ -118,11 +116,14 @@ pub async fn chat(session: &Session, model: &str, messages: &Value, mut piece: i
             let line = String::from_utf8_lossy(&line);
             let Some(data) = line.trim().strip_prefix("data:") else { continue };
             if data.trim() == "[DONE]" {
-                return Ok(());
+                return if written { Ok(()) } else { Err(TEXT.empty_reply.into()) };
             }
-            if let Ok(event) = serde_json::from_str::<Value>(data.trim())
-                && let Some(text) = event["choices"][0]["delta"]["content"].as_str()
-            {
+            let event: Value = serde_json::from_str(data.trim()).map_err(|_| TEXT.interrupted.to_string())?;
+            if event.get("error").is_some() {
+                return Err(Refusal::from_answer(&event, TEXT.interrupted).message);
+            }
+            if let Some(text) = event["choices"][0]["delta"]["content"].as_str() {
+                written |= !text.is_empty();
                 piece(text);
             }
         }

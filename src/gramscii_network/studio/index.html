@@ -45,6 +45,7 @@
       </div>
       <div class="glass">
         <div class="row"><h3>Computers</h3><button id="invite">+ Invite</button></div>
+        <button id="phone" hidden>Connect a phone <span aria-hidden="true">↗</span></button>
         <div id="requests"></div><div id="devices"></div>
         <p id="issues" role="status"></p>
       </div>
@@ -66,5 +67,13 @@
   </section>
 </main>
 <dialog id="panel" aria-labelledby="heading"><h2 id="heading"></h2><p id="detail"></p>
+  <div id="scan" hidden>
+    <canvas id="qr" role="img"></canvas>
+    <div><small id="phase"></small><p id="scanHelp"></p>
+      <select id="interface" aria-label="Computer address"></select>
+      <code id="address"></code>
+    </div>
+    <div id="trust"><small>SHA-256</small><code id="fingerprint"></code></div>
+  </div>
   <strong id="digits"></strong><div id="actions"></div></dialog>
 </body></html>

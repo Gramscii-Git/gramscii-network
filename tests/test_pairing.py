@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 
@@ -138,3 +139,19 @@ async def test_a_reveal_that_cannot_be_read_closes_the_invitation_and_a_bad_comm
             assert response.status == 400
     await server.close()
     assert invitation.done.done() and invitation.done.result() is False
+
+
+async def test_closing_an_invitation_ends_a_pending_confirmation():
+    waiting = asyncio.Event()
+    choice = asyncio.get_running_loop().create_future()
+
+    async def confirm(digits, request):
+        waiting.set()
+        return await choice
+
+    invitation = pairing.Invitation(_bundle, confirm)
+    decision = asyncio.create_task(invitation._approved("123 456", REQUEST))
+    await waiting.wait()
+    invitation.done.cancel()
+    assert await decision is False
+    assert choice.cancelled()

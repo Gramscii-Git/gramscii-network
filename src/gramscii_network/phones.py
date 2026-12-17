@@ -22,8 +22,10 @@ import ssl
 import struct
 import time
 from pathlib import Path
+from string import Template
 from typing import TYPE_CHECKING
 
+import segno
 from aiohttp import ClientError, ClientTimeout, web
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
@@ -66,6 +68,27 @@ def fingerprint(root: Path) -> str:
     return " ".join(f"{byte:02X}" for byte in hashlib.sha256(der).digest())
 
 
+def _certified_addresses(root: Path) -> set[str]:
+    cert = x509.load_pem_x509_certificate((root / "browser.pem").read_bytes())
+    names = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    return {str(ip) for ip in names.get_values_for_type(x509.IPAddress) if identity.private(str(ip))}
+
+
+def setup_links(root: Path, settings: identity.Settings) -> list[dict]:
+    """Only offer interfaces that the browser certificate names and the subnet policy allows."""
+    covered = _certified_addresses(root)
+    return [
+        dict(address=ip, setup=f"http://{ip}:{settings.certificate_port}/", app=f"https://{ip}:{settings.phone_port}/")
+        for ip in addresses(settings.subnets)
+        if ip in covered
+    ]
+
+
+def qr_rows(url: str) -> list[list[int]]:
+    """Include the QR quiet zone in the matrix sent to Studio."""
+    return [list(row) for row in segno.make_qr(url).matrix_iter()]
+
+
 def _reported(data: dict) -> dict:
     """The fields of a phone's report, each of its type or null."""
     kept = {}
@@ -105,27 +128,31 @@ class Phones:
     # The certificate page.
 
     async def page(self, request: web.Request) -> web.Response:
-        name = html.escape(self.agent.me.network)
-        body = (
-            "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-            f"<title>{name}: the certificate for phones</title>"
-            "<style>body { font-family: system-ui, sans-serif; max-width: 34rem; margin: 2rem auto; padding: 0 1rem }"
-            " code { overflow-wrap: anywhere }</style></head><body>"
-            f"<h1>Network {name}</h1>"
-            "<p>Install this computer's certificate once, so this phone can trust it. It vouches only for this"
-            " network's devices on private addresses, never for a site on the internet.</p>"
-            "<p><a href='/gramscii-network.crt'>Download the certificate</a></p>"
-            "<p>Before trusting it, compare its SHA-256 fingerprint, in the certificate's details on the phone, with"
-            " the one <code>gramscii-network phone</code> prints on the computer. They must be identical:</p>"
-            f"<p><code>{fingerprint(self.agent.me.root)}</code></p>"
-            "<p>iPhone: allow the download, install it in Settings, General, VPN and device management, then turn on"
-            " full trust in General, About, Certificate trust settings. Android: Settings, Security, Encryption and"
-            " credentials, Install a certificate, CA certificate.</p>"
-            f"<p>Then open <code>https://{html.escape(request.host.rsplit(':', 1)[0])}:"
-            f"{self.agent.settings.phone_port}</code>.</p></body></html>"
+        address = request.transport.get_extra_info("sockname")[0]
+        if address not in _certified_addresses(self.agent.me.root):
+            return error(
+                400, "no certificate for this address, check the network and restart the agent", "invalid_address"
+            )
+        template = Template((Path(__file__).parent / "phone_setup.html").read_text())
+        body = template.substitute(
+            network=html.escape(self.agent.me.network),
+            fingerprint=fingerprint(self.agent.me.root),
+            app=f"https://{address}:{self.agent.settings.phone_port}/",
         )
-        return web.Response(text=body, content_type="text/html")
+        return web.Response(
+            text=body,
+            content_type="text/html",
+            headers={
+                **GUARDED,
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": (
+                    "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+                ),
+            },
+        )
+
+    async def style(self, request: web.Request) -> web.Response:
+        return web.FileResponse(Path(__file__).parent / "phone_setup.css", headers=GUARDED)
 
     async def certificate(self, request: web.Request) -> web.Response:
         der = x509.load_pem_x509_certificate((self.agent.me.root / "phones.pem").read_bytes()).public_bytes(
@@ -170,7 +197,10 @@ class Phones:
             ) as answer:
                 body = await answer.json()
                 if answer.status != 200:
-                    return error(answer.status, str(body.get("error")), "pairing")
+                    kind = {403: "refused", 409: "in_use" if request.match_info["step"] == "commit" else "closed"}.get(
+                        answer.status, "pairing"
+                    )
+                    return error(answer.status, str(body.get("error")), kind)
                 return web.json_response(body)
         except (ClientError, TimeoutError, ValueError, AttributeError):
             return error(409, "the invitation on this computer has closed", "closed")
@@ -275,6 +305,7 @@ class Phones:
     def page_app(self) -> web.Application:
         app = web.Application(middlewares=[contained])
         app.router.add_get("/", self.page)
+        app.router.add_get("/phone_setup.css", self.style)
         app.router.add_get("/gramscii-network.crt", self.certificate)
         return app
 
